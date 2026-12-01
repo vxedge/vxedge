@@ -962,6 +962,12 @@ pub enum InvariantError {
     )]
     UndefinedVxlanSlice { tunnel: String, slice: String },
     #[error(
+        "vxlan tunnel `{tunnel}` with `network.data_plane: ovs` is refused: it joins the bridge \
+         as a Linux bridge port and has not been tested on an OVS bridge. Use the default \
+         `kernel-bridge` data plane."
+    )]
+    VxlanOnOvs { tunnel: String },
+    #[error(
         "link `{link}` carries impairments but binds no slice — it has no access port to render \
          netem onto, so the impairment would be dropped without a word"
     )]
@@ -1157,6 +1163,11 @@ impl Experiment {
         }
 
         for t in &self.tunnels {
+            if t.kind == TunnelKind::Vxlan && self.data_plane == DataPlaneKind::Ovs {
+                errors.push(E::VxlanOnOvs {
+                    tunnel: t.id.clone(),
+                });
+            }
             for slice in &t.vxlan_slices {
                 if !slice_ids.contains(&slice.as_str()) {
                     errors.push(E::UndefinedVxlanSlice {

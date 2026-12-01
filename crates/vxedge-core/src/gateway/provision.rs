@@ -826,12 +826,10 @@ fn teardown_ingress_filter(sh: &Shell, ep: &super::plan::EndpointPlan) -> Result
     sh.run_tolerate_missing("nft", &["delete", "table", "netdev", &table])
 }
 
-/// One gateway-terminated tunnel (`docs/ROADMAP.md` #16), applied or torn down identically
-/// regardless of `network.data_plane` for both kinds: a WireGuard interface is a routed L3
-/// endpoint, never enslaved to the bridge/OVS switch itself; a VXLAN interface *does* enslave
-/// to the bridge, but as a trunk-like port the same way the uplink itself is — neither depends
-/// on which switching fabric is otherwise in use. Called once, from the `DataPlane` trait's
-/// shared default `apply`, and from both backends' `teardown`/`observe`.
+/// One gateway-terminated tunnel (`docs/ROADMAP.md` #16). A WireGuard interface is a routed L3
+/// endpoint, never enslaved to the bridge/OVS switch itself, so it is the same on either data
+/// plane. A VXLAN interface joins the bridge as a trunk-like port through Linux bridge calls, so
+/// it needs the kernel bridge: `Ovs::apply_tunnels` refuses it.
 fn apply_tunnel(
     sh: &Shell,
     plan: &GatewayPlan,
@@ -1346,10 +1344,9 @@ pub trait DataPlane {
 
     fn observe(&self, sh: &Shell, plan: &GatewayPlan) -> Result<GatewayObservation, NetOpsError>;
 
-    /// WireGuard tunnels the gateway terminates (`docs/ROADMAP.md` #16). Given a default
-    /// implementation here, not per-backend: a tunnel is a routed L3 endpoint independent of
-    /// which fabric backs the VLAN slices, so `KernelBridge` and `Ovs` share one implementation
-    /// rather than each redeclaring it — see `apply_tunnels`'s own doc comment.
+    /// The tunnels the gateway terminates (`docs/ROADMAP.md` #16). Given a default implementation
+    /// here, not per-backend: a WireGuard tunnel is a routed L3 endpoint independent of which
+    /// fabric backs the VLAN slices. `Ovs` refuses a VXLAN tunnel first — see `apply_tunnel`.
     fn apply_tunnels(&self, sh: &Shell, plan: &GatewayPlan) -> Result<(), NetOpsError> {
         apply_tunnels(sh, plan)
     }
@@ -1650,6 +1647,26 @@ impl DataPlane for Ovs {
 
     fn apply_endpoints(&self, sh: &Shell, plan: &GatewayPlan) -> Result<(), NetOpsError> {
         ovs_apply_endpoints(sh, plan)
+    }
+
+    fn apply_tunnels(&self, sh: &Shell, plan: &GatewayPlan) -> Result<(), NetOpsError> {
+        // Refused at validation (`InvariantError::VxlanOnOvs`); a hand-built plan is refused
+        // here rather than have its tunnel attached with Linux bridge calls.
+        if let Some(t) = plan
+            .tunnels
+            .iter()
+            .find(|t| t.kind == crate::model::TunnelKind::Vxlan)
+        {
+            return Err(NetOpsError::Command {
+                cmdline: "ovs apply_tunnels".to_string(),
+                stderr: format!(
+                    "vxlan tunnel `{}` with `network.data_plane: ovs` has not been tested; use \
+                     `kernel-bridge`",
+                    t.id
+                ),
+            });
+        }
+        apply_tunnels(sh, plan)
     }
 
     fn teardown(&self, sh: &Shell, plan: &GatewayPlan) -> Result<(), NetOpsError> {

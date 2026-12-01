@@ -2842,6 +2842,27 @@ devices: {}
         }
     }
 
+    #[test]
+    fn a_vxlan_tunnel_on_ovs_is_refused() {
+        let on = |data_plane: &str| {
+            VXLAN_TUNNEL_BASE.replace(
+                "network:\n",
+                &format!("network:\n  data_plane: {data_plane}\n"),
+            )
+        };
+        match load_yaml(&on("ovs")) {
+            Err(crate::model::LoadError::Invariants(errs)) => assert_eq!(
+                errs,
+                vec![InvariantError::VxlanOnOvs {
+                    tunnel: "site-b".into()
+                }]
+            ),
+            other => panic!("expected an Invariants error, got {other:?}"),
+        }
+        // `kernel-bridge`, named or not, carries a VXLAN tunnel.
+        assert!(load_yaml(&on("kernel-bridge")).is_ok());
+    }
+
     /// A `kind: vxlan` tunnel's model builds *and* plans successfully end to end — provisioning
     /// landed 2026-08-04 (`docs/ROADMAP.md` #16). `plan.rs`'s own
     /// `a_vxlan_tunnel_plans_successfully_extending_its_declared_slice` covers the plan's exact
