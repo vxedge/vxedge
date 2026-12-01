@@ -10,8 +10,9 @@ All notable changes to this repo are documented here. Format follows
 
 - `README.md` names the gate schedule, gPTP time sync and the `vxcapsule` crate; `AGENTS.md` says every zone
   backend.
-- A `kind: vxlan` tunnel with `network.data_plane: ovs` is refused at validation. The gateway attaches the tunnel
-  with Linux bridge calls, and the pair had no test. WireGuard tunnels are unaffected.
+- A `kind: vxlan` tunnel with `network.data_plane: ovs` is refused, at validation and, for a hand-built plan,
+  before the gateway creates anything. The gateway attaches the tunnel as a Linux bridge port, which an OVS bridge
+  does not accept: the kernel answers `Operation not supported`. WireGuard tunnels are unaffected.
 
 ### Security
 

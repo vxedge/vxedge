@@ -962,8 +962,8 @@ pub enum InvariantError {
     )]
     UndefinedVxlanSlice { tunnel: String, slice: String },
     #[error(
-        "vxlan tunnel `{tunnel}` with `network.data_plane: ovs` is refused: it joins the bridge \
-         as a Linux bridge port and has not been tested on an OVS bridge. Use the default \
+        "vxlan tunnel `{tunnel}` with `network.data_plane: ovs` is not supported: it joins the \
+         bridge as a Linux bridge port, which an OVS bridge does not accept. Use the default \
          `kernel-bridge` data plane."
     )]
     VxlanOnOvs { tunnel: String },
