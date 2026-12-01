@@ -6,18 +6,25 @@ All notable changes to this repo are documented here. Format follows
 
 ## [Unreleased]
 
+## [0.35.1] - 2026-12-01
+
+`url` 2.5.9 for RUSTSEC-2026-0592. A manifest with a `kind: vxlan` tunnel and `network.data_plane: ovs` now fails
+validation, because an OVS bridge does not accept the tunnel's port: use `kernel-bridge`, the default. No RPC or
+message changes.
+
 ### Changed
 
 - `README.md` names the gate schedule, gPTP time sync and the `vxcapsule` crate; `AGENTS.md` says every zone
-  backend.
+  backend (#225).
 - A `kind: vxlan` tunnel with `network.data_plane: ovs` is refused, at validation and, for a hand-built plan,
   before the gateway creates anything. The gateway attaches the tunnel as a Linux bridge port, which an OVS bridge
-  does not accept: the kernel answers `Operation not supported`. WireGuard tunnels are unaffected.
+  does not accept: the kernel answers `Operation not supported`. WireGuard tunnels are unaffected
+  (#227, #228).
 
 ### Security
 
 - `url` 2.5.9, for RUSTSEC-2026-0592: `Url::origin()` on nested `blob:` URLs overflowed the stack. vxedge reaches
-  it through bollard, cloud-hypervisor-client and wasmtime-wasi.
+  it through bollard, cloud-hypervisor-client and wasmtime-wasi (#226).
 
 ## [0.35.0] - 2026-11-21
 
