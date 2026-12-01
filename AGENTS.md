@@ -73,7 +73,7 @@ skills, load them when the file you're touching matches their scope: **open5gs-u
 patterns** (fiveg/ config rendering + UE-netns networking gotchas), **vxapi-protobuf-
 design** (proto/ RPC/message design and versioning), **network-provisioning-patterns**
 (writing gateway/ netops/plan/provision code, as opposed to verifying it), and
-**zone-backend-contract** (the container/qemu-microvm/libvirt attachment + guest-bundle
+**zone-backend-contract** (every zone backend's attachment + the guest-bundle
 contract, shared with `vxparts` — zone-class guest images).
 
 ## Work items

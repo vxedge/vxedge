@@ -6,6 +6,11 @@ All notable changes to this repo are documented here. Format follows
 
 ## [Unreleased]
 
+### Changed
+
+- `README.md` names the gate schedule, gPTP time sync and the `vxcapsule` crate; `AGENTS.md` says every zone
+  backend.
+
 ### Security
 
 - `url` 2.5.9, for RUSTSEC-2026-0592: `Url::origin()` on nested `blob:` URLs overflowed the stack. vxedge reaches
