@@ -829,7 +829,7 @@ fn teardown_ingress_filter(sh: &Shell, ep: &super::plan::EndpointPlan) -> Result
 /// One gateway-terminated tunnel (`docs/ROADMAP.md` #16). A WireGuard interface is a routed L3
 /// endpoint, never enslaved to the bridge/OVS switch itself, so it is the same on either data
 /// plane. A VXLAN interface joins the bridge as a trunk-like port through Linux bridge calls, so
-/// it needs the kernel bridge: `Ovs::apply_tunnels` refuses it.
+/// it needs the kernel bridge: `Ovs` refuses it (`refuse_vxlan_on_ovs`).
 fn apply_tunnel(
     sh: &Shell,
     plan: &GatewayPlan,
@@ -1346,7 +1346,7 @@ pub trait DataPlane {
 
     /// The tunnels the gateway terminates (`docs/ROADMAP.md` #16). Given a default implementation
     /// here, not per-backend: a WireGuard tunnel is a routed L3 endpoint independent of which
-    /// fabric backs the VLAN slices. `Ovs` refuses a VXLAN tunnel first — see `apply_tunnel`.
+    /// fabric backs the VLAN slices. `Ovs` refuses a VXLAN tunnel — see `apply_tunnel`.
     fn apply_tunnels(&self, sh: &Shell, plan: &GatewayPlan) -> Result<(), NetOpsError> {
         apply_tunnels(sh, plan)
     }
@@ -1632,12 +1632,36 @@ fn ovs_observe(sh: &Shell, plan: &GatewayPlan) -> Result<GatewayObservation, Net
 /// which switching fabric the interface underneath it belongs to.
 pub struct Ovs;
 
+/// Refuses a plan with a VXLAN tunnel: the tunnel joins the bridge as a Linux bridge port, and the
+/// kernel answers `Operation not supported` when the bridge is an OVS one. Validation refuses the
+/// pair first (`InvariantError::VxlanOnOvs`), so only a hand-built plan gets here.
+fn refuse_vxlan_on_ovs(stage: &str, plan: &GatewayPlan) -> Result<(), NetOpsError> {
+    match plan
+        .tunnels
+        .iter()
+        .find(|t| t.kind == crate::model::TunnelKind::Vxlan)
+    {
+        None => Ok(()),
+        Some(t) => Err(NetOpsError::Command {
+            cmdline: format!("ovs {stage}"),
+            stderr: format!(
+                "vxlan tunnel `{}` with `network.data_plane: ovs` is not supported: it joins the \
+                 bridge as a Linux bridge port, which an OVS bridge does not accept. Use \
+                 `kernel-bridge`",
+                t.id
+            ),
+        }),
+    }
+}
+
 impl DataPlane for Ovs {
     fn name(&self) -> &'static str {
         "ovs"
     }
 
     fn apply_links(&self, sh: &Shell, plan: &GatewayPlan) -> Result<(), NetOpsError> {
+        // The first stage, so a refused plan leaves nothing on the host.
+        refuse_vxlan_on_ovs("apply_links", plan)?;
         ovs_apply_links(sh, plan)
     }
 
@@ -1650,22 +1674,7 @@ impl DataPlane for Ovs {
     }
 
     fn apply_tunnels(&self, sh: &Shell, plan: &GatewayPlan) -> Result<(), NetOpsError> {
-        // Refused at validation (`InvariantError::VxlanOnOvs`); a hand-built plan is refused
-        // here rather than have its tunnel attached with Linux bridge calls.
-        if let Some(t) = plan
-            .tunnels
-            .iter()
-            .find(|t| t.kind == crate::model::TunnelKind::Vxlan)
-        {
-            return Err(NetOpsError::Command {
-                cmdline: "ovs apply_tunnels".to_string(),
-                stderr: format!(
-                    "vxlan tunnel `{}` with `network.data_plane: ovs` has not been tested; use \
-                     `kernel-bridge`",
-                    t.id
-                ),
-            });
-        }
+        refuse_vxlan_on_ovs("apply_tunnels", plan)?;
         apply_tunnels(sh, plan)
     }
 
@@ -1707,6 +1716,71 @@ mod seam_tests {
     #[test]
     fn ovs_is_reachable_through_the_same_selector() {
         assert_eq!(data_plane(crate::model::DataPlaneKind::Ovs).name(), "ovs");
+    }
+
+    fn ovs_plan_with_a_tunnel(kind: crate::model::TunnelKind) -> GatewayPlan {
+        GatewayPlan {
+            instance: crate::instance::Instance::FIRST,
+            bridge: "vxseamtest".into(),
+            uplink: "vxseamup".into(),
+            uplink_peer: "vxseamupp".into(),
+            uplink_ns: "vxseamh".into(),
+            root_rate_mbps: 500,
+            slices: vec![],
+            endpoints: vec![],
+            tunnels: vec![crate::gateway::plan::TunnelPlan {
+                id: "site-b".into(),
+                name: "vxseamtun".into(),
+                kind,
+                listen_port: None,
+                address: None,
+                peer_public_key: None,
+                peer_endpoint: None,
+                peer_allowed_ips: vec![],
+                vni: Some(100),
+                remote: Some("198.51.100.7".parse().unwrap()),
+                dstport: Some(4789),
+                vxlan_vlans: vec![101],
+            }],
+            snssai_slice_ids: vec![],
+            data_plane: crate::model::DataPlaneKind::Ovs,
+            shaping: None,
+            time_sync: None,
+        }
+    }
+
+    /// A hand-built plan passes validation by, so the backend refuses the pair itself: at its
+    /// first stage, before anything is created, and at the tunnel stage, which a caller may run
+    /// alone. The shell names a namespace that does not exist, so a lost refusal fails here
+    /// without touching the host, even as root.
+    #[test]
+    fn ovs_refuses_a_vxlan_tunnel_before_creating_anything() {
+        let sh = Shell {
+            netns: Some("vxseam-absent".into()),
+            ..Shell::default()
+        };
+        let plan = ovs_plan_with_a_tunnel(crate::model::TunnelKind::Vxlan);
+        for (stage, result) in [
+            ("ovs apply_links", Ovs.apply(&sh, &plan)),
+            ("ovs apply_links", Ovs.apply_links(&sh, &plan)),
+            ("ovs apply_tunnels", Ovs.apply_tunnels(&sh, &plan)),
+        ] {
+            match result {
+                Err(NetOpsError::Command { cmdline, stderr }) => {
+                    assert_eq!(cmdline, stage);
+                    assert!(stderr.contains("`site-b`"), "{stderr}");
+                    assert!(stderr.contains("`kernel-bridge`"), "{stderr}");
+                }
+                other => panic!("expected {stage} to refuse the tunnel, got {other:?}"),
+            }
+        }
+    }
+
+    /// WireGuard is a routed endpoint, not a bridge port, so OVS does not refuse it.
+    #[test]
+    fn ovs_does_not_refuse_a_wireguard_tunnel() {
+        let plan = ovs_plan_with_a_tunnel(crate::model::TunnelKind::Wireguard);
+        assert!(refuse_vxlan_on_ovs("apply_links", &plan).is_ok());
     }
 
     /// The exact tokens handed to `tc`. Worth pinning as a unit test because the netns test can
