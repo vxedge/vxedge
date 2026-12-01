@@ -6,6 +6,11 @@ All notable changes to this repo are documented here. Format follows
 
 ## [Unreleased]
 
+### Security
+
+- `url` 2.5.9, for RUSTSEC-2026-0592: `Url::origin()` on nested `blob:` URLs overflowed the stack. vxedge reaches
+  it through bollard, cloud-hypervisor-client and wasmtime-wasi.
+
 ## [0.35.0] - 2026-11-21
 
 A VM bundle can carry its guest's whole system as a root disk: `backend: qemu-microvm` boots it from a snapshot
