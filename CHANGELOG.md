@@ -6,6 +6,11 @@ All notable changes to this repo are documented here. Format follows
 
 ## [Unreleased]
 
+### Changed
+
+- The Cloud Hypervisor backend was tested with v55.0 using the existing client, including root and
+  unprivileged guest networking tests. v55.0 requires Linux kernel 6.8 or newer.
+
 ## [0.35.1] - 2026-12-01
 
 `url` 2.5.9 for RUSTSEC-2026-0592. A manifest with a `kind: vxlan` tunnel and `network.data_plane: ovs` now fails
