@@ -6,6 +6,16 @@ All notable changes to this repo are documented here. Format follows
 
 ## [Unreleased]
 
+### Changed
+
+- The Cloud Hypervisor backend was tested with v55.0 using the existing client, including root and
+  unprivileged guest networking tests. v55.0 requires Linux kernel 6.8 or newer.
+
+### Security
+
+- Update Wasmtime to 50.0.4 to address RustSec advisories affecting 50.0.3, and replace the yanked
+  `pin-project-lite` lockfile version.
+
 ## [0.35.1] - 2026-12-01
 
 `url` 2.5.9 for RUSTSEC-2026-0592. A manifest with a `kind: vxlan` tunnel and `network.data_plane: ovs` now fails
