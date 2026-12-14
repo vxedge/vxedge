@@ -15,7 +15,7 @@
 //!
 //! The vehicle is two container devices whose payload is the pause image, a databroker on the
 //! compute one, and an OTA service that is the pause image again. The databroker is the published
-//! `kuksa-databroker` 0.7.1 by digest, pulled once beforehand.
+//! `kuksa-databroker` 0.7.2 by digest, pulled once beforehand.
 //!
 //! The gateway is the host's own `vxbr0`, as in a deployment, so the host must have no vehicle up,
 //! and the test refuses to start if it sees a `vx`/`vz` link, a `vx` namespace or a `vx` container.
@@ -26,7 +26,7 @@
 //! plus a cached sudo credential for its `tc` and `nft` calls. Podman is reached over the user's
 //! API socket (`systemctl --user enable --now podman.socket`). Ignored by default, and not run in
 //! CI. Run with:
-//!   podman pull ghcr.io/eclipse-kuksa/kuksa-databroker@sha256:529d8c6d3cc223362667672978bcb8f92c4d356b25aedd336e7a2e004d7279bd
+//!   podman pull ghcr.io/eclipse-kuksa/kuksa-databroker@sha256:27a134f15e3caf79156c72434123babb26e9b80bd5423434c85061d074f74658
 //!   podman pull registry.k8s.io/pause@sha256:278fb9dbcca9518083ad1e11276933a2e96f23de604a3a08cc3c80002767d24c
 //!   BIN=$(cargo test -p vxedged --test vehicle_lifecycle_live --no-run --message-format=json \
 //!     | jq -r 'select(.target.name=="vehicle_lifecycle_live" and .executable) | .executable')
@@ -55,9 +55,9 @@ use vxedge_api::v1::{
 use vxedge_core::containers::PAUSE_IMAGE;
 use vxedge_core::services::KUKSA_MEMBER;
 
-/// The databroker exp-015 ran: `kuksa-databroker` 0.7.1.
+/// The databroker the test vehicle runs: `kuksa-databroker` 0.7.2.
 const DATABROKER: &str = "ghcr.io/eclipse-kuksa/kuksa-databroker@sha256:\
-                          529d8c6d3cc223362667672978bcb8f92c4d356b25aedd336e7a2e004d7279bd";
+                          27a134f15e3caf79156c72434123babb26e9b80bd5423434c85061d074f74658";
 
 /// How long one lifecycle job may take. A real `up` here takes a few seconds.
 const JOB_TIMEOUT: Duration = Duration::from_secs(300);
