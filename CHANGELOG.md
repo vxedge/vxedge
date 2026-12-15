@@ -6,6 +6,13 @@ All notable changes to this repo are documented here. Format follows
 
 ## [Unreleased]
 
+### Security
+
+- `vxcapsule` pins Wasmtime 50.0.4 (from 50.0.3), the release that fixes RUSTSEC-2026-0633 to -0644 and -0646 to
+  -0648, Wasmtime and Cranelift advisories that a guest component could reach.
+- `serde_json` 1.0.157 for RUSTSEC-2026-0649, -0650 and -0659. `pin-project-lite` 0.2.19 and `serde` 1.0.230 replace
+  yanked releases. No RPC or message changes.
+
 ## [0.35.1] - 2026-12-01
 
 `url` 2.5.9 for RUSTSEC-2026-0592. A manifest with a `kind: vxlan` tunnel and `network.data_plane: ovs` now fails
