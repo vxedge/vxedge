@@ -12,7 +12,7 @@
 //! change for its own reasons.
 
 use super::*;
-use crate::workspace::{PartEntry, VehicleDoc, Workspace};
+use crate::workspace::{LinkKindDoc, PartEntry, VehicleDoc, Workspace};
 use serde_yaml_ng::Value;
 
 #[derive(Debug, thiserror::Error)]
@@ -644,12 +644,13 @@ fn channel_endpoint(raw: &str) -> Endpoint {
     }
 }
 
-fn link_kind(slice: Option<&String>) -> LinkKind {
-    // Today's §6.0 links carry only a slice; a slice-bound link crosses the gateway trunk,
-    // anything else is a direct attachment. Explicit `kind:` arrives with the schema change.
-    match slice {
-        Some(_) => LinkKind::VlanTrunk,
-        None => LinkKind::Direct,
+fn link_kind(kind: Option<LinkKindDoc>, slice: Option<&String>) -> LinkKind {
+    // Without an explicit `kind`, a slice-bound link crosses the gateway trunk and anything else
+    // is a direct attachment.
+    match (kind, slice) {
+        (Some(LinkKindDoc::Can), _) => LinkKind::Can,
+        (None, Some(_)) => LinkKind::VlanTrunk,
+        (None, None) => LinkKind::Direct,
     }
 }
 
@@ -967,7 +968,7 @@ fn build_entity(
                 Ok(Link {
                     id: l.id.clone(),
                     endpoints: l.endpoints.iter().map(link_endpoint).collect(),
-                    kind: link_kind(l.slice.as_ref()),
+                    kind: link_kind(l.kind, l.slice.as_ref()),
                     slice: l.slice.clone(),
                     harness: l.harness.as_ref().map(harness_of),
                     impairments: l
@@ -975,9 +976,11 @@ fn build_entity(
                         .as_ref()
                         .map(|i| impairment_of(&l.id, i))
                         .transpose()?,
+                    dbc: l.dbc.clone(),
                 })
             })
             .collect::<Result<_, ModelError>>()?,
+        gateways: doc.gateways.clone(),
         channels: doc
             .channels
             .iter()
@@ -1268,13 +1271,31 @@ pub enum LoadError {
     MultipleVehicles(usize, String),
     #[error("a bare vehicle workspace needs exactly one `kind: baseline` document, found none")]
     NoBaseline,
+    #[error("{0}")]
+    Can(String),
     #[error("a bare vehicle workspace needs exactly one `kind: baseline` document, found {0}: {1}")]
     MultipleBaselines(usize, String),
 }
 
 /// Workspace directory → checked model. The single entry point for provisioning.
 pub fn load_dir(root: &std::path::Path) -> Result<Experiment, LoadError> {
-    checked(build(&Workspace::load_validated(root)?)?)
+    let exp = checked(build(&Workspace::load_validated(root)?)?)?;
+    check_can(root, &exp)?;
+    Ok(exp)
+}
+
+/// Resolve the CAN routes against the folder's own DBC files, so a validator reports a misspelled
+/// message. Nothing of it is kept: planning resolves them again where it needs them.
+fn check_can(root: &std::path::Path, exp: &Experiment) -> Result<(), LoadError> {
+    if !crate::can::is_declared(exp) {
+        return Ok(());
+    }
+    let instance = crate::instance::Instance::FIRST;
+    let gateway = crate::gateway::GatewayPlan::from_model(exp, instance)
+        .map_err(|e| LoadError::Can(e.to_string()))?;
+    crate::can::CanPlan::load(Some(root), exp, &gateway)
+        .map(|_| ())
+        .map_err(|e| LoadError::Can(e.to_string()))
 }
 
 /// Workspace YAML text → checked model, for callers with no directory to point at: an inline

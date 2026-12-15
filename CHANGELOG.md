@@ -6,8 +6,23 @@ All notable changes to this repo are documented here. Format follows
 
 ## [Unreleased]
 
+### Added
+
+- CAN FD zone buses (`kind: can`, ARCHITECTURE.md §6.0.1, in build): a link joins two container devices with a `vxcan`
+  pair, and an entry of the vehicle's new `gateways` block routes the DBC messages it lists to a VLAN slice, as IEEE
+  1722 ACF-CAN in UDP. A device with a bus and no slice link now starts, with no Ethernet port. The DBC must be inside the package, and
+  `pkg vendor` copies it.
+- The `can-rtt-probe` measurement (§6.0.3) sends a CAN request from the uplink side through a gateway and times the
+  ECU's reply. It is a message-path test: the ECU must run a program that copies the payload back. It runs the
+  host's `vxcangw`, found on `PATH` or named with `--vxcangw-bin`, which a run's `tools.json` now lists.
+- `up` and `down` have a `can-gateway` stage (`EXPERIMENT_STAGE_CAN_GATEWAY`), with `can-gateway.up` and
+  `can-gateway.down` events and a `RESOURCE_KIND_CAN_GATEWAY` status component. `HostCapabilities.can` says whether
+  the kernel has `vxcan` and `can_raw`; `Plan` and `up` refuse a bus without them
+  (`ERROR_REASON_HOST_REQUIREMENT_UNMET`).
+
 ### Changed
 
+- `NodePlan` keeps a node's Ethernet port in one optional field, `ethernet`. No plan changes for an existing manifest.
 - The Cloud Hypervisor backend was tested with v55.0 using the existing client, including root and
   unprivileged guest networking tests. v55.0 requires Linux kernel 6.8 or newer.
 

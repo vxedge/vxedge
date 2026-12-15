@@ -170,14 +170,16 @@ message PackageCampaign {
 
 message PackageMeasurement {
   string id = 1;
-  // `rtt-probe`.
+  // `rtt-probe` or `can-rtt-probe`.
   string kind = 2;
-  // A device id, or `host`.
+  // A device id, or `host`. `internet` for a `can-rtt-probe`.
   string from = 3;
   // A device id, or `internet`.
   string to = 4;
+  // For a `can-rtt-probe`, its gateway's slice.
   string slice = 5;
   uint32 rate_pps = 6;
+  // 0 for a `can-rtt-probe`, whose messages have their own length.
   uint32 payload_bytes = 7;
   // `measurements/<id>`.
   string entity = 8;

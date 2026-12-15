@@ -303,7 +303,7 @@ pub enum ZoneBackendError {
 /// Wraps a [`netlink::NetlinkError`] with the node this seam's callers actually need to act on
 /// — mirrors `gateway::provision`'s own `nl()` mapper, adapted to carry the node id
 /// `ZoneBackendError::Runtime` already asks for rather than a bare command line.
-fn nl(np: &NodePlan, e: netlink::NetlinkError) -> ZoneBackendError {
+pub(super) fn nl(np: &NodePlan, e: netlink::NetlinkError) -> ZoneBackendError {
     ZoneBackendError::Runtime {
         node: np.node_id.clone(),
         detail: format!("netlink: {e}"),
@@ -411,7 +411,8 @@ pub(super) fn netns_port_up(sh: &Shell, np: &NodePlan) -> Result<(), ZoneBackend
     // where the interface currently lives. See `gateway::netlink`'s own module doc for why
     // netns create/delete is `rtnetlink::NetworkNamespace`, not a hand-rolled unshare/mount.
     crate::gateway::netops::ensure_named_netns(sh, &ns)?;
-    attach_port(sh, np, &ns)
+    attach_port(sh, np, &ns)?;
+    super::can_bus::attach(sh, np, &ns)
 }
 
 fn container_up(sh: &Shell, np: &NodePlan) -> Result<(), ZoneBackendError> {
@@ -423,7 +424,9 @@ fn container_up(sh: &Shell, np: &NodePlan) -> Result<(), ZoneBackendError> {
     let group = payload_group(np)?;
     let client = block_on(ContainerClient::connect_user()).map_err(|e| ct(np, e))?;
     let (handle, _) = block_on(client.ensure_group(&group)).map_err(|e| ct(np, e))?;
-    attach_port(sh, np, &infra_netns(&handle))?;
+    let ns = infra_netns(&handle);
+    attach_port(sh, np, &ns)?;
+    super::can_bus::attach(sh, np, &ns)?;
     block_on(client.ensure_member(&group, &handle, &payload_spec(image, np)))
         .map_err(|e| ct(np, e))?;
     Ok(())
@@ -491,7 +494,7 @@ pub(super) fn container_down(sh: &Shell, np: &NodePlan) -> Result<(), ZoneBacken
             ),
         });
     }
-    Ok(())
+    super::can_bus::detach(sh, np)
 }
 
 /// How long `down` waits for the kernel to finish destroying a port.
@@ -514,17 +517,19 @@ pub(super) fn wait_until(timeout: std::time::Duration, mut done: impl FnMut() ->
 /// The namespace currently holding this node's port, if it has one: the registry name, or the
 /// group's infra namespace. Any daemon error reads as none.
 fn port_netns(np: &NodePlan) -> Option<String> {
-    match &np.image {
-        None => {
-            let ns = np.runtime_name();
-            netlink::netns_exists(&ns).then_some(ns)
-        }
-        Some(_) => block_on(async {
-            let client = ContainerClient::connect_user().await.ok()?;
-            client.handle(&np.runtime_name()).await.ok()
-        })
-        .map(|handle| infra_netns(&handle)),
+    node_netns(&np.runtime_name(), np.image.is_some())
+}
+
+/// [`port_netns`] for a node known only by its runtime name: the far node of a CAN bus.
+pub(super) fn node_netns(runtime_name: &str, has_image: bool) -> Option<String> {
+    if !has_image {
+        return netlink::netns_exists(runtime_name).then(|| runtime_name.to_string());
     }
+    block_on(async {
+        let client = ContainerClient::connect_user().await.ok()?;
+        client.handle(runtime_name).await.ok()
+    })
+    .map(|handle| infra_netns(&handle))
 }
 
 /// Run `spec` as one more member of a running node's container group, in its namespace: a
@@ -561,19 +566,25 @@ pub fn member_down(np: &NodePlan, spec: &ContainerSpec) -> Result<(), ZoneBacken
 
 /// Whether that member is running, as Podman reports it. An unreachable Podman reads as down.
 pub fn member_status(np: &NodePlan, spec: &ContainerSpec) -> NodeState {
-    let running = payload_group(np).ok().and_then(|group| {
-        let name = group.member_container_name(spec).ok()?;
-        block_on(async {
-            let client = ContainerClient::connect_user().await.ok()?;
-            let status = client.group_status(group.name()).await.ok()?;
-            Some(status.member(&name).is_some_and(|c| c.is_running()))
-        })
-    });
-    if running == Some(true) {
-        NodeState::Up
-    } else {
-        NodeState::Down
+    match member_running(np, spec) {
+        Ok(true) => NodeState::Up,
+        Ok(false) | Err(_) => NodeState::Down,
     }
+}
+
+/// [`member_status`] for a caller that must tell a stopped member from a question Podman did not
+/// answer.
+pub fn member_running(np: &NodePlan, spec: &ContainerSpec) -> Result<bool, ZoneBackendError> {
+    let group = payload_group(np)?;
+    let name = group
+        .member_container_name(spec)
+        .map_err(|e| ct(np, e.into()))?;
+    block_on(async {
+        let client = ContainerClient::connect_user().await?;
+        let status = client.group_status(group.name()).await?;
+        Ok(status.member(&name).is_some_and(|c| c.is_running()))
+    })
+    .map_err(|e| ct(np, e))
 }
 
 fn container_status(_sh: &Shell, np: &NodePlan) -> NodeState {
@@ -590,7 +601,8 @@ fn container_status(_sh: &Shell, np: &NodePlan) -> NodeState {
             None => return NodeState::Down,
         },
     };
-    if np.ethernet.is_none() || netlink::link_exists(Some(&ns), "eth0") {
+    let port = np.ethernet.is_none() || netlink::link_exists(Some(&ns), "eth0");
+    if port && super::can_bus::is_attached(np, &ns) {
         NodeState::Up
     } else {
         NodeState::Down
@@ -1549,6 +1561,7 @@ mod tests {
                 ip_cidr: Some("10.101.0.9/24".into()),
                 extra_cidrs: Vec::new(),
             }),
+            can: Vec::new(),
             bundle: None,
             remote_bundle: None,
             image: Some(PAUSE_IMAGE.into()),

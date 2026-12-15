@@ -479,6 +479,9 @@ pub struct VehicleDoc {
     /// The vehicle's signals, placed on one of its devices (`ARCHITECTURE.md` §6.0.1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signal_plane: Option<crate::services::SignalPlane>,
+    /// What joins the vehicle's buses to Ethernet, by id (`ARCHITECTURE.md` §6.0.1).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub gateways: BTreeMap<String, crate::can::CanGateway>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -556,6 +559,19 @@ pub struct LinkDoc {
     /// in grams is a `tc` argument.
     #[serde(default)]
     pub harness: Option<HarnessDoc>,
+    /// What the link is. Absent is an Ethernet attachment, as before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<LinkKindDoc>,
+    /// The message file of a `kind: can` link, relative to the package (`ARCHITECTURE.md` §6.0.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dbc: Option<String>,
+}
+
+/// The values a link's `kind` takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LinkKindDoc {
+    Can,
 }
 
 /// A harness segment's physical properties, as an author states them.
@@ -1232,7 +1248,11 @@ impl Workspace {
                     });
                 }
 
-                if let Some(imp) = &l.impairments {
+                // A bus refuses impairments outright (`can::link_problems`), so "bind a slice"
+                // would be the wrong advice for one.
+                if let Some(imp) = &l.impairments
+                    && l.kind.is_none()
+                {
                     check_impairments(&v.id, &l.id, imp, l.slice.is_some(), &mut errors);
                 }
                 // Unlike impairments, harness carries no slice-binding rule: it feeds a

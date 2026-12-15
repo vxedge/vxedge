@@ -26,7 +26,7 @@ pub struct MeasurementSvc {
     pub audit: Arc<Audit>,
     pub shell: Shell,
     pub runtime_dir: PathBuf,
-    pub vxprobe_bin: String,
+    pub bins: run::ProbeBins,
     pub containers: LazyClient,
     /// The part cache, where a published guest bundle's `meta.json` declares its reflector.
     pub cache_dir: PathBuf,
@@ -111,11 +111,11 @@ impl MeasurementService for MeasurementSvc {
             d => u64::from(d),
         };
         let selected = select(resolved.placements, &req.ids)?;
-        let (shell, containers, runtime_dir, bin) = (
+        let (shell, containers, runtime_dir, bins) = (
             self.shell.clone(),
             self.containers.clone(),
             scope.dir.clone(),
-            self.vxprobe_bin.clone(),
+            self.bins.clone(),
         );
         let events = self.engine.events().clone();
         let job = self
@@ -132,7 +132,7 @@ impl MeasurementService for MeasurementSvc {
                         &shell,
                         &containers,
                         &runtime_dir,
-                        &bin,
+                        &bins,
                         placement,
                         duration_s,
                     )
@@ -206,7 +206,7 @@ impl MeasurementService for MeasurementSvc {
             .model
             .measurements
             .iter()
-            .map(|m| (m.id.clone(), m.kind.as_str().to_string()))
+            .map(|m| (m.id.clone(), m.kind().as_str().to_string()))
             .collect();
         let measurements = resolved
             .placements

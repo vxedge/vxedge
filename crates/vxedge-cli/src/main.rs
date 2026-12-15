@@ -657,6 +657,7 @@ enum StageArg {
     Zones,
     Compute,
     TimeSync,
+    CanGateway,
     SignalPlane,
     Services,
 }
@@ -668,6 +669,7 @@ impl StageArg {
             StageArg::Zones => vxedge_api::v1::ExperimentStage::Zones as i32,
             StageArg::Compute => vxedge_api::v1::ExperimentStage::Compute as i32,
             StageArg::TimeSync => vxedge_api::v1::ExperimentStage::TimeSync as i32,
+            StageArg::CanGateway => vxedge_api::v1::ExperimentStage::CanGateway as i32,
             StageArg::SignalPlane => vxedge_api::v1::ExperimentStage::SignalPlane as i32,
             StageArg::Services => vxedge_api::v1::ExperimentStage::Services as i32,
         }

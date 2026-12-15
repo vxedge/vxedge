@@ -4,7 +4,7 @@
 //! ```yaml
 //! measurements:
 //!   ctl-rtt:
-//!     kind: rtt-probe        # the one kind so far
+//!     kind: rtt-probe        # or can-rtt-probe, below
 //!     from: ecu1             # a device id, or `host`: the node the probe sends from
 //!     to: internet           # a device id, or `internet`: the far side of the shared uplink
 //!     slice: adas            # the slice the probe's packets travel on
@@ -25,6 +25,14 @@
 //! `from: host` sends from the host's own namespace over the slice's VLAN, from the first address
 //! of the `to` node's subnet: the far side a `to: internet` probe answers on, used the other way
 //! round. That is how a probe reaches a VM, whose namespace is the guest's.
+//!
+//! A `can-rtt-probe` names a CAN message and its reply in place of a slice. The vehicle's `gateways`
+//! say which bus and slice carry them ([`crate::can::exchanges`]):
+//!
+//! ```yaml
+//!   door-path: { kind: can-rtt-probe, from: internet, to: doorfl,
+//!                    request: WindowCommand, reply: WindowStatus, rate_pps: 200 }
+//! ```
 //!
 //! An experiment that `isolate`s a device brings that device up alone, so each of its
 //! measurements' device ends must be that device.
@@ -60,45 +68,128 @@ pub const MAX_RATE_PPS: u32 = 100_000;
 pub enum Kind {
     /// Paced UDP probes echoed by a reflector: round-trip time, jitter and loss.
     RttProbe,
+    /// Paced CAN requests through a gateway, each answered by the ECU: the same figures.
+    CanRttProbe,
 }
 
 impl Kind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::RttProbe => "rtt-probe",
+            Self::CanRttProbe => "can-rtt-probe",
         }
     }
 }
 
 /// One declared measurement.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Measurement {
     /// Its key in the block.
-    #[serde(skip)]
     pub id: String,
-    pub kind: Kind,
     pub from: String,
     pub to: String,
-    pub slice: String,
-    #[serde(default = "default_rate_pps")]
     pub rate_pps: u32,
-    #[serde(default = "default_payload_bytes")]
-    pub payload_bytes: u32,
+    pub probe: Probe,
 }
+
+/// What a measurement sends, and what each kind alone needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Probe {
+    /// `rtt-probe`.
+    Udp { slice: String, payload_bytes: u32 },
+    /// `can-rtt-probe`: DBC message names.
+    Can { request: String, reply: String },
+}
+
+/// A measurement as written: every kind's fields, which [`MeasurementDoc::typed`] sorts out.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MeasurementDoc {
+    kind: Kind,
+    from: String,
+    to: String,
+    slice: Option<String>,
+    #[serde(default = "default_rate_pps")]
+    rate_pps: u32,
+    payload_bytes: Option<u32>,
+    request: Option<String>,
+    reply: Option<String>,
+}
+
+impl MeasurementDoc {
+    fn typed(self, id: String) -> Result<Measurement, String> {
+        let kind = self.kind.as_str();
+        let refuse = |field: &str, given: bool| match given {
+            true => Err(format!("{id}: a `{kind}` takes no `{field}`")),
+            false => Ok(()),
+        };
+        let need = |field: &str, value: Option<String>| {
+            value.ok_or_else(|| format!("{id}: a `{kind}` needs `{field}`"))
+        };
+        let probe = match self.kind {
+            Kind::RttProbe => {
+                refuse("request", self.request.is_some())?;
+                refuse("reply", self.reply.is_some())?;
+                Probe::Udp {
+                    slice: need("slice", self.slice)?,
+                    payload_bytes: self.payload_bytes.unwrap_or(DEFAULT_PAYLOAD_BYTES),
+                }
+            }
+            Kind::CanRttProbe => {
+                refuse("slice", self.slice.is_some())?;
+                refuse("payload_bytes", self.payload_bytes.is_some())?;
+                Probe::Can {
+                    request: need("request", self.request)?,
+                    reply: need("reply", self.reply)?,
+                }
+            }
+        };
+        Ok(Measurement {
+            id,
+            from: self.from,
+            to: self.to,
+            rate_pps: self.rate_pps,
+            probe,
+        })
+    }
+}
+
+const DEFAULT_PAYLOAD_BYTES: u32 = 64;
 
 fn default_rate_pps() -> u32 {
     100
-}
-
-fn default_payload_bytes() -> u32 {
-    64
 }
 
 impl Measurement {
     /// The entity its samples name (§12).
     pub fn entity(&self) -> String {
         format!("measurements/{}", self.id)
+    }
+
+    pub fn kind(&self) -> Kind {
+        match self.probe {
+            Probe::Udp { .. } => Kind::RttProbe,
+            Probe::Can { .. } => Kind::CanRttProbe,
+        }
+    }
+
+    /// The slice its packets travel on. A CAN probe's is its gateway's, so it is `None` when no
+    /// gateway carries the messages.
+    pub fn slice_in(&self, model: &Experiment) -> Option<String> {
+        match &self.probe {
+            Probe::Udp { slice, .. } => Some(slice.clone()),
+            Probe::Can { request, reply } => crate::can::exchanges(model, &self.to, request, reply)
+                .pop()
+                .map(|e| e.slice),
+        }
+    }
+
+    /// What it sends as `payload_bytes`, when the manifest decides that.
+    pub fn payload_bytes(&self) -> Option<u32> {
+        match self.probe {
+            Probe::Udp { payload_bytes, .. } => Some(payload_bytes),
+            Probe::Can { .. } => None,
+        }
     }
 }
 
@@ -107,12 +198,9 @@ pub fn parse(block: Option<&Value>) -> Result<Vec<Measurement>, String> {
     let Some(block) = block else {
         return Ok(Vec::new());
     };
-    let map: BTreeMap<String, Measurement> = serde_yaml_ng::from_value(block.clone())
+    let map: BTreeMap<String, MeasurementDoc> = serde_yaml_ng::from_value(block.clone())
         .map_err(|e| format!("{e} (a map of measurement id to measurement)"))?;
-    Ok(map
-        .into_iter()
-        .map(|(id, m)| Measurement { id, ..m })
-        .collect())
+    map.into_iter().map(|(id, m)| m.typed(id)).collect()
 }
 
 /// Every problem with the experiment's measurements, and with the nodes its functional checks
@@ -131,13 +219,28 @@ pub fn problems(model: &Experiment) -> Vec<Problem> {
                 detail,
             })
         };
-        if !model.slices.iter().any(|s| s.id == m.slice) {
+        let bad_rate = (!(1..=MAX_RATE_PPS).contains(&m.rate_pps))
+            .then(|| format!("{} is outside 1 to {MAX_RATE_PPS}", m.rate_pps));
+        let (slice, payload_bytes) = match &m.probe {
+            Probe::Udp {
+                slice,
+                payload_bytes,
+            } => (slice, *payload_bytes),
+            Probe::Can { request, reply } => {
+                can_problems(model, m, request, reply, &mut push);
+                if let Some(detail) = bad_rate {
+                    push("rate_pps", detail);
+                }
+                continue;
+            }
+        };
+        if !model.slices.iter().any(|s| &s.id == slice) {
             push(
                 "slice",
-                format!("`{}` is not a slice in `network.slices`", m.slice),
+                format!("`{slice}` is not a slice in `network.slices`"),
             );
         }
-        let on_ue = is_snssai(model, &m.slice);
+        let on_ue = is_snssai(model, slice);
         if m.from == INTERNET {
             push(
                 "from",
@@ -148,9 +251,8 @@ pub fn problems(model: &Experiment) -> Vec<Problem> {
                 push(
                     "from",
                     format!(
-                        "slice `{}` is `mode: s-nssai`: a probe on it runs from the slice's UE, \
-                         and `host` sends over a VLAN slice",
-                        m.slice
+                        "slice `{slice}` is `mode: s-nssai`: a probe on it runs from the slice's \
+                         UE, and `host` sends over a VLAN slice"
                     ),
                 );
             } else if m.to == INTERNET {
@@ -161,9 +263,9 @@ pub fn problems(model: &Experiment) -> Vec<Problem> {
                 );
             }
         } else if on_ue {
-            ue_end_problems(model, &m.from, &m.slice, &mut push);
+            ue_end_problems(model, &m.from, slice, &mut push);
         } else {
-            end_problems(model, &m.from, &m.slice, "from", &mut push);
+            end_problems(model, &m.from, slice, "from", &mut push);
         }
         if m.to == m.from {
             push("to", format!("`{}` is also the `from` end", m.to));
@@ -173,13 +275,12 @@ pub fn problems(model: &Experiment) -> Vec<Problem> {
             push(
                 "to",
                 format!(
-                    "slice `{}` is `mode: s-nssai`: a probe on it runs between the slice's UE and \
-                     the data network, so its `to` is `internet`",
-                    m.slice
+                    "slice `{slice}` is `mode: s-nssai`: a probe on it runs between the slice's UE \
+                     and the data network, so its `to` is `internet`"
                 ),
             );
         } else if m.to != INTERNET {
-            end_problems(model, &m.to, &m.slice, "to", &mut push);
+            end_problems(model, &m.to, slice, "to", &mut push);
         }
         if let Some(only) = &model.isolate {
             for (field, end) in [("from", &m.from), ("to", &m.to)] {
@@ -194,24 +295,94 @@ pub fn problems(model: &Experiment) -> Vec<Problem> {
                 }
             }
         }
-        if !(1..=MAX_RATE_PPS).contains(&m.rate_pps) {
-            push(
-                "rate_pps",
-                format!("{} is outside 1 to {MAX_RATE_PPS}", m.rate_pps),
-            );
+        if let Some(detail) = bad_rate {
+            push("rate_pps", detail);
         }
-        if !(MIN_PAYLOAD_BYTES..=MAX_PAYLOAD_BYTES).contains(&m.payload_bytes) {
+        if !(MIN_PAYLOAD_BYTES..=MAX_PAYLOAD_BYTES).contains(&payload_bytes) {
             push(
                 "payload_bytes",
-                format!(
-                    "{} is outside {MIN_PAYLOAD_BYTES} to {MAX_PAYLOAD_BYTES}",
-                    m.payload_bytes
-                ),
+                format!("{payload_bytes} is outside {MIN_PAYLOAD_BYTES} to {MAX_PAYLOAD_BYTES}"),
             );
         }
     }
+    shared_gateways(model, &mut out);
     shared_far_sides(model, &mut out);
     out
+}
+
+/// What is wrong with a `can-rtt-probe`: its ends, and whether exactly one gateway carries its
+/// two messages.
+fn can_problems(
+    model: &Experiment,
+    m: &Measurement,
+    request: &str,
+    reply: &str,
+    push: &mut impl FnMut(&str, String),
+) {
+    if m.from != INTERNET {
+        push(
+            "from",
+            format!(
+                "a `can-rtt-probe` sends from the uplink side, a gateway's one peer: `from` is \
+                 `internet`, not `{}`",
+                m.from
+            ),
+        );
+    }
+    if !model.entities.iter().any(|v| v.devices.contains_key(&m.to)) {
+        push(
+            "to",
+            format!("`{}` is not a device of the experiment's vehicles", m.to),
+        );
+        return;
+    }
+    match crate::can::exchanges(model, &m.to, request, reply).len() {
+        1 => {}
+        0 => push(
+            "request",
+            format!(
+                "no gateway carries `{request}` to `{}` and `{reply}` back: name a message of its \
+                 `to_bus`, one of its `from_bus`, and the device at the other end of its bus",
+                m.to
+            ),
+        ),
+        n => push(
+            "request",
+            format!("{n} gateways carry `{request}` and `{reply}`, so the path is ambiguous"),
+        ),
+    }
+    if let Some(only) = &model.isolate {
+        push(
+            "to",
+            format!(
+                "the experiment isolates `{only}`, and a CAN round trip needs both devices of the \
+                 bus"
+            ),
+        );
+    }
+}
+
+/// A gateway sends to one peer address, so one probe can hold it.
+fn shared_gateways(model: &Experiment, out: &mut Vec<Problem>) {
+    let mut taken: BTreeMap<String, &str> = BTreeMap::new();
+    for m in &model.measurements {
+        let Probe::Can { request, reply } = &m.probe else {
+            continue;
+        };
+        for e in crate::can::exchanges(model, &m.to, request, reply) {
+            if let Some(first) = taken.insert(e.gateway.clone(), &m.id) {
+                out.push(Problem {
+                    kind: ProblemKind::Measurement,
+                    experiment: model.id.clone(),
+                    field: format!("measurements.{}.to", m.id),
+                    detail: format!(
+                        "measurement `{first}` already uses gateway `{}`, which answers one peer",
+                        e.gateway
+                    ),
+                });
+            }
+        }
+    }
 }
 
 /// Two far sides on different slices with one address would put that address on two VLAN
@@ -231,18 +402,21 @@ fn shared_far_sides(model: &Experiment, out: &mut Vec<Problem>) {
     };
     // A probe to `internet` answers on the far side of its sender's subnet, and a probe from
     // `host` sends from the far side of its target's.
-    let measured: Vec<(&Measurement, String)> = model
+    let measured: Vec<(&Measurement, String, String)> = model
         .measurements
         .iter()
         .filter_map(|m| {
-            let near = if m.to == INTERNET {
-                &m.from
-            } else if m.from == HOST {
-                &m.to
-            } else {
-                return None;
+            let (near, slice) = match &m.probe {
+                Probe::Udp { slice, .. } if m.to == INTERNET => (m.from.clone(), slice.clone()),
+                Probe::Udp { slice, .. } if m.from == HOST => (m.to.clone(), slice.clone()),
+                Probe::Udp { .. } => return None,
+                Probe::Can { request, reply } => {
+                    let e = crate::can::exchanges(model, &m.to, request, reply).pop()?;
+                    (e.on, e.slice)
+                }
             };
-            Some((m, far_of(near, &m.slice)?))
+            let far = far_of(&near, &slice)?;
+            Some((m, slice, far))
         })
         .collect();
     let loads: Vec<(String, String, String)> = model
@@ -265,27 +439,26 @@ fn shared_far_sides(model: &Experiment, out: &mut Vec<Problem>) {
             Some((format!("traffic profile `{}`", p.id), slice, addr))
         })
         .collect();
-    for (i, (a, addr)) in measured.iter().enumerate() {
-        let earlier = measured[..i].iter().map(|(b, other)| {
+    for (i, (a, on, addr)) in measured.iter().enumerate() {
+        let earlier = measured[..i].iter().map(|(b, slice, other)| {
             (
                 format!("measurement `{}`", b.id),
-                b.slice.clone(),
+                slice.clone(),
                 other.clone(),
             )
         });
         let clash = earlier
             .chain(loads.iter().cloned())
-            .find(|(_, slice, other)| other == addr && *slice != a.slice);
+            .find(|(_, slice, other)| other == addr && slice != on);
         if let Some((who, slice, _)) = clash {
             out.push(Problem {
                 kind: ProblemKind::Measurement,
                 experiment: model.id.clone(),
                 field: format!("measurements.{}.to", a.id),
                 detail: format!(
-                    "its far side is {addr} on slice `{}`, and {who} puts {addr} on slice \
+                    "its far side is {addr} on slice `{on}`, and {who} puts {addr} on slice \
                      `{slice}`: one host address cannot answer on two VLANs. Run one of them at \
-                     a time",
-                    a.slice
+                     a time"
                 ),
             });
         }
@@ -508,7 +681,7 @@ measurements:
         );
         assert_eq!(fields(&m), Vec::<String>::new());
         let peer = m.measurements.iter().find(|x| x.id == "peer").unwrap();
-        assert_eq!((peer.rate_pps, peer.payload_bytes), (100, 64));
+        assert_eq!((peer.rate_pps, peer.payload_bytes()), (100, Some(64)));
         assert_eq!(peer.entity(), "measurements/peer");
     }
 

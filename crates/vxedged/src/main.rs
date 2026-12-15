@@ -89,6 +89,11 @@ struct Args {
     #[arg(long, default_value = "vxprobe", env = "VXEDGE_VXPROBE_BIN")]
     vxprobe_bin: String,
 
+    /// Path to the `vxcangw` binary `MeasurementService` runs for a `can-rtt-probe`. Default
+    /// assumes it's on PATH. A CAN gateway itself runs from the image its manifest names.
+    #[arg(long, default_value = "vxcangw", env = "VXEDGE_VXCANGW_BIN")]
+    vxcangw_bin: String,
+
     /// Path to the `vxtraffic` binary `TrafficService` spawns for
     /// one-directional load profiles (`traffic_profiles.<id>.bandwidth_mbps`).
     /// Default assumes it's on PATH.
@@ -307,7 +312,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         audit: audit.clone(),
         shell: shell.clone(),
         runtime_dir: args.runtime_dir.clone(),
-        vxprobe_bin: args.vxprobe_bin.clone(),
+        bins: vxedge_core::measurements::run::ProbeBins {
+            vxprobe: args.vxprobe_bin.clone(),
+            vxcangw: args.vxcangw_bin.clone(),
+        },
         containers: containers.clone(),
         cache_dir: cache_dir.clone(),
     });
@@ -324,6 +332,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tools = Arc::new(tools::Tools::new(
         [
             ("vxprobe", &args.vxprobe_bin),
+            ("vxcangw", &args.vxcangw_bin),
             ("vxtraffic", &args.vxtraffic_bin),
             ("vxota", &args.vxota_bin),
             ("vxota-probe", &args.vxota_probe_bin),

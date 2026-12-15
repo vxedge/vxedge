@@ -118,6 +118,11 @@ message HostCapabilities {
   // password. `Plan` and `up` refuse a workspace with `network.time_sync` with
   // ERROR_REASON_HOST_REQUIREMENT_UNMET when it is false.
   bool gptp = 8;
+  // Whether the kernel has `vxcan` and `can_raw`, which a `kind: can` link needs
+  // (`ARCHITECTURE.md` §6.0.1): each is loaded, built in, or installed for the running kernel.
+  // `Plan` and `up` refuse a workspace with such a link with
+  // ERROR_REASON_HOST_REQUIREMENT_UNMET when it is false.
+  bool can = 9;
 }
 
 message HostGpu {

@@ -315,6 +315,13 @@ impl VehicleService for VehicleSvc {
                         );
                     }
                     p.checkpoint()?;
+                    if wants(&stages, ExperimentStage::CanGateway) {
+                        done.push(
+                            svc.stage_can_gateways(&model, dir.as_deref(), true, &p, &run)
+                                .await?,
+                        );
+                    }
+                    p.checkpoint()?;
                     if wants(&stages, ExperimentStage::SignalPlane) {
                         done.push(
                             svc.stage_signal_plane(&model, dir.as_deref(), true, &p, &run)
@@ -408,6 +415,13 @@ impl VehicleService for VehicleSvc {
                     if wants(&stages, ExperimentStage::SignalPlane)
                         && let Err(e) = svc
                             .stage_signal_plane(&model, dir.as_deref(), false, &p, &run)
+                            .await
+                    {
+                        failures.push(e);
+                    }
+                    if wants(&stages, ExperimentStage::CanGateway)
+                        && let Err(e) = svc
+                            .stage_can_gateways(&model, dir.as_deref(), false, &p, &run)
                             .await
                     {
                         failures.push(e);
@@ -508,7 +522,7 @@ impl VehicleService for VehicleSvc {
             }
             Ok::<_, Status>(out)
         };
-        let (gw, typed, services, signal_plane, time_sync) = tokio::join!(
+        let (gw, typed, services, signal_plane, time_sync, can_gateways) = tokio::join!(
             self.handles
                 .gateway
                 .observe(run.scope.instance, Some(gateway), None),
@@ -518,6 +532,8 @@ impl VehicleService for VehicleSvc {
                 .signal_plane_component(&model, dir.as_deref(), &run),
             self.handles
                 .time_sync_components(&model, dir.as_deref(), &run),
+            self.handles
+                .can_gateway_components(&model, dir.as_deref(), &run),
         );
         let (gw, typed) = (gw?, typed?);
         let gw_status = gw.status.clone().unwrap_or_default();
@@ -526,6 +542,7 @@ impl VehicleService for VehicleSvc {
         components.extend(services?);
         components.extend(signal_plane?);
         components.extend(time_sync?);
+        components.extend(can_gateways?);
 
         let (status, mut components) =
             crate::status::composite_rollup(&id, ResourceKind::Vehicle, gw_status, components);

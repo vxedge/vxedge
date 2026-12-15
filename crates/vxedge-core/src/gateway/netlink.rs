@@ -53,11 +53,11 @@
 use futures_util::TryStreamExt;
 use rtnetlink::packet_route::AddressFamily;
 use rtnetlink::packet_route::link::{
-    AfSpecBridge, BridgeVlanInfoFlags, InfoData, InfoVeth, LinkAttribute, LinkExtentMask,
+    AfSpecBridge, BridgeVlanInfoFlags, InfoData, InfoVeth, LinkAttribute, LinkExtentMask, LinkFlags,
 };
 use rtnetlink::{
-    LinkBridge, LinkBridgeVlan, LinkMessageBuilder, LinkUnspec, LinkVeth, LinkVlan, LinkVxlan,
-    LinkWireguard, NetworkNamespace, RouteMessageBuilder,
+    LinkBridge, LinkBridgeVlan, LinkMessageBuilder, LinkUnspec, LinkVeth, LinkVlan, LinkVxcan,
+    LinkVxlan, LinkWireguard, NetworkNamespace, RouteMessageBuilder,
 };
 use std::os::fd::AsRawFd;
 
@@ -309,6 +309,69 @@ pub fn link_tx_queues(netns: Option<&str>, dev: &str) -> Result<Option<u32>, Net
             LinkAttribute::NumTxQueues(n) => Some(*n),
             _ => None,
         }))
+    })
+}
+
+/// `dev`'s MTU and whether it is administratively up, or `None` when it does not exist.
+pub fn link_mtu_up(netns: Option<&str>, dev: &str) -> Result<Option<(u32, bool)>, NetlinkError> {
+    let dev = dev.to_string();
+    run_async(netns, "link_mtu_up", move |handle| async move {
+        let mut links = handle.link().get().match_name(dev).execute();
+        let msg = match links.try_next().await {
+            Ok(Some(msg)) => msg,
+            Ok(None) => return Ok(None),
+            Err(e) if is_missing(&e) => return Ok(None),
+            Err(e) => return Err(op_err("link_mtu_up", e)),
+        };
+        let mtu = msg.attributes.iter().find_map(|a| match a {
+            LinkAttribute::Mtu(mtu) => Some(*mtu),
+            _ => None,
+        });
+        let up = msg.header.flags.contains(LinkFlags::Up);
+        Ok(mtu.map(|mtu| (mtu, up)))
+    })
+}
+
+/// Creates a `vxcan` pair with `mtu` on both ends, left down. The MTU is set explicitly because
+/// the kernel's default changed in Linux 6.18, and here because the driver refuses a change on an
+/// end that is up. A pair that cannot be given its MTU is removed again.
+pub fn add_vxcan_pair(
+    netns: Option<&str>,
+    name: &str,
+    peer: &str,
+    mtu: u32,
+) -> Result<(), NetlinkError> {
+    const OP: &str = "add_vxcan_pair";
+    let (name, peer) = (name.to_string(), peer.to_string());
+    run_async(netns, OP, move |handle| async move {
+        handle
+            .link()
+            .add(LinkVxcan::new(&name, &peer).build())
+            .execute()
+            .await
+            .map_err(|e| op_err(OP, e))?;
+        let mut sized = Ok(());
+        for end in [&name, &peer] {
+            sized = match link_index(&handle, end).await {
+                Ok(Some(idx)) => handle
+                    .link()
+                    .set(LinkUnspec::new_with_index(idx).mtu(mtu).build())
+                    .execute()
+                    .await
+                    .map_err(|e| op_err(OP, e)),
+                Ok(None) => Err(NetlinkError::LinkNotFound { name: end.clone() }),
+                Err(e) => Err(op_err(OP, e)),
+            };
+            if sized.is_err() {
+                break;
+            }
+        }
+        if sized.is_err()
+            && let Ok(Some(idx)) = link_index(&handle, &name).await
+        {
+            let _ = handle.link().del(idx).execute().await;
+        }
+        sized
     })
 }
 

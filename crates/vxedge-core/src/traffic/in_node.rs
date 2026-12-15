@@ -149,6 +149,11 @@ pub async fn up(
                 "`{node}` runs a guest, which an in-node profile does not reach"
             )));
         }
+        Reflector::CanEcu { node, .. } => {
+            return Err(err(format!(
+                "`{node}` is behind a CAN gateway, which an in-node profile does not reach"
+            )));
+        }
         Reflector::FarSide(f) => {
             // A load needs the far-side address too: the source resolves it on its own subnet.
             let reflect = p.pps.is_some() && !running(runtime_dir, &p.id, "reflect");

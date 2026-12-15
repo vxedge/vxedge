@@ -238,6 +238,7 @@ mod tests {
                 ip_cidr: Some("192.168.98.3/24".into()),
                 extra_cidrs: Vec::new(),
             }),
+            can: Vec::new(),
             bundle: Some(dir.to_path_buf()),
             module: None,
             remote_bundle: None,

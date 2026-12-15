@@ -60,6 +60,7 @@ fn remote_plan() -> NodePlan {
             ip_cidr: None,
             extra_cidrs: Vec::new(),
         }),
+        can: Vec::new(),
         bundle: None,
         remote_bundle: Some((REFERENCE.to_string(), DIGEST.to_string())),
         image: None,

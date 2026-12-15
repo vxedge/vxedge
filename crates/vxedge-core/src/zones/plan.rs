@@ -5,6 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::can::CanAttachment;
 use crate::gateway::plan::{EndpointKind, GatewayPlan};
 use crate::model::{Backend, DeviceRole, QemuOptions};
 
@@ -61,6 +62,8 @@ pub enum ZonePlanError {
          veth or by tap. Add `backend: container|qemu-microvm|libvirt|cloud-hypervisor|wasm-capsule|attach|qemu-mcu`."
     )]
     DeviceWithoutBackend(String),
+    #[error(transparent)]
+    CanName(#[from] crate::can::NameCollision),
 }
 
 /// A node's attachment to the gateway: one bridge access port and what it carries.
@@ -95,6 +98,8 @@ pub struct NodePlan {
     /// The node's port on the gateway. Only a `container` node may have none: an ECU whose one
     /// connection is a CAN bus (`ARCHITECTURE.md` §6.0.1).
     pub ethernet: Option<EthernetPort>,
+    /// The node's ends of CAN buses. Empty on every backend but `container`.
+    pub can: Vec<CanAttachment>,
     /// For vm/rtimage kinds: guest bundle dir (vmlinuz + initrd.img or `rootfs.img`; `firmware.elf`
     /// for qemu-mcu),
     /// resolved against the manifest's directory when relative.
@@ -320,23 +325,7 @@ pub fn plan_nodes_from_model(
                 // runner starts itself inside the named netns — the contract every shipped
                 // workspace relies on, so it stays the default.
                 let (image, run) = match backend {
-                    Backend::Container => {
-                        let images: Vec<&crate::model::Part> = entity
-                            .functions_on(&device.id)
-                            .filter_map(|f| f.part.as_ref())
-                            .filter(|part| part.is_oci_payload())
-                            .collect();
-                        if images.len() > 1 {
-                            return Err(ZonePlanError::AmbiguousImage {
-                                device: device.id.clone(),
-                                count: images.len(),
-                            });
-                        }
-                        match images.first() {
-                            Some(part) => (Some(part.image_ref()), part.run.clone()),
-                            None => (None, crate::model::PartRun::default()),
-                        }
-                    }
+                    Backend::Container => container_payload(entity, device)?,
                     Backend::Libvirt
                     | Backend::QemuMicrovm
                     | Backend::CloudHypervisor
@@ -405,21 +394,79 @@ pub fn plan_nodes_from_model(
                     module,
                     image,
                     run,
+                    can: crate::can::attachments(entity, device, gateway.instance),
                     pinned_cpus: device.pinned_cpus.clone(),
                     qemu: device.qemu,
                 });
             }
+            plans.extend(can_only_node(entity, device, gateway.instance, &plans)?);
         }
     }
     // Every gateway endpoint must have found a node: an endpoint with nothing to attach would
     // leave a bridge port dangling, shaped and counted but connected to nothing.
-    if plans.len() != gateway.endpoints.len() {
+    let ports = plans.iter().filter(|p| p.ethernet.is_some()).count();
+    if ports != gateway.endpoints.len() {
         return Err(ZonePlanError::EndpointMismatch {
             gateway: gateway.endpoints.len(),
-            zones: plans.len(),
+            zones: ports,
         });
     }
+    if let Some(collision) = crate::can::name_collision(exp, gateway.instance) {
+        return Err(collision.into());
+    }
     Ok(plans)
+}
+
+/// A container device's OCI payload and how it starts, or neither when it runs host processes.
+fn container_payload(
+    entity: &crate::model::Entity,
+    device: &crate::model::Device,
+) -> Result<(Option<String>, crate::model::PartRun), ZonePlanError> {
+    let images: Vec<&crate::model::Part> = entity
+        .functions_on(&device.id)
+        .filter_map(|f| f.part.as_ref())
+        .filter(|part| part.is_oci_payload())
+        .collect();
+    match images.as_slice() {
+        [] => Ok((None, crate::model::PartRun::default())),
+        [part] => Ok((Some(part.image_ref()), part.run.clone())),
+        many => Err(ZonePlanError::AmbiguousImage {
+            device: device.id.clone(),
+            count: many.len(),
+        }),
+    }
+}
+
+/// The node of a device that has a CAN bus and no gateway port: an ECU behind a zone controller.
+/// `None` for a device with no bus, or one already planned from its slice link. The model refuses
+/// a bus on any backend but `container`, so no other is planned here.
+fn can_only_node(
+    entity: &crate::model::Entity,
+    device: &crate::model::Device,
+    instance: crate::instance::Instance,
+    planned: &[NodePlan],
+) -> Result<Option<NodePlan>, ZonePlanError> {
+    let can = crate::can::attachments(entity, device, instance);
+    if can.is_empty() || planned.iter().any(|p| p.node_id == device.id) {
+        return Ok(None);
+    }
+    let (image, run) = container_payload(entity, device)?;
+    Ok(Some(NodePlan {
+        zone_id: device.zone.clone().unwrap_or_else(|| device.id.clone()),
+        node_id: device.id.clone(),
+        instance,
+        role: device.role,
+        backend: Backend::Container,
+        ethernet: None,
+        can,
+        bundle: None,
+        module: None,
+        remote_bundle: None,
+        image,
+        run,
+        pinned_cpus: device.pinned_cpus.clone(),
+        qemu: device.qemu,
+    }))
 }
 
 /// Local bundle directories the plan will boot that are not on disk (or lack `vmlinuz`, or both

@@ -78,6 +78,8 @@ pub struct Entity {
     pub devices: BTreeMap<String, Device>,
     pub functions: BTreeMap<String, Function>,
     pub links: Vec<Link>,
+    /// What joins its buses to Ethernet, by id.
+    pub gateways: BTreeMap<String, crate::can::CanGateway>,
     pub channels: Vec<Channel>,
 }
 
@@ -367,6 +369,8 @@ pub struct Link {
     pub harness: Option<Harness>,
     /// PHY characteristics to emulate on this segment. `None` is an unimpaired virtual wire.
     pub impairments: Option<Impairment>,
+    /// The bus's message file, on a [`LinkKind::Can`] link.
+    pub dbc: Option<String>,
 }
 
 /// What crossing a harness segment costs a packet — the emulated half of [`Harness`], which
@@ -1062,6 +1066,16 @@ pub enum InvariantError {
          takes that name in the device's container group. Rename the service."
     )]
     FollowerNameTaken { name: String, device: String },
+    #[error("CAN link `{link}`: {problem}")]
+    CanLink {
+        link: String,
+        problem: crate::can::LinkProblem,
+    },
+    #[error("gateway `{gateway}`: {problem}")]
+    CanGateway {
+        gateway: String,
+        problem: crate::can::GatewayProblem,
+    },
 }
 
 impl Experiment {
@@ -1081,6 +1095,14 @@ impl Experiment {
             on: &p.kuksa.on,
         });
         services.chain(kuksa)
+    }
+
+    /// Every image that joins a device's container group because the manifest names it there: the
+    /// placed services, the signal plane and each CAN gateway.
+    pub fn member_images(&self) -> impl Iterator<Item = &str> {
+        self.placements()
+            .map(|p| p.image.url.as_str())
+            .chain(crate::can::gateway_images(self))
     }
 
     /// Check every model invariant, reporting all violations rather than the first.
@@ -1226,6 +1248,13 @@ impl Experiment {
             }
 
             let mut link_ids: BTreeMap<&str, ()> = BTreeMap::new();
+            for (id, gw) in &entity.gateways {
+                let broken = crate::can::gateway_problems(self, entity, id, gw);
+                errors.extend(broken.into_iter().map(|problem| E::CanGateway {
+                    gateway: id.clone(),
+                    problem,
+                }));
+            }
             for l in &entity.links {
                 if link_ids.insert(l.id.as_str(), ()).is_some() {
                     errors.push(E::DuplicateLink {
@@ -1255,7 +1284,15 @@ impl Experiment {
                 // `UndefinedSlice` is: a model reaching a planner by any other route — a future
                 // adapter, an alternative frontend, a test fixture — must not be able to skip
                 // the one impairment mistake that fails silently.
-                if l.impairments.is_some_and(|i| !i.is_empty()) && l.slice.is_none() {
+                let can = crate::can::link_problems(self, entity, l);
+                errors.extend(can.into_iter().map(|problem| E::CanLink {
+                    link: l.id.clone(),
+                    problem,
+                }));
+                if l.impairments.is_some_and(|i| !i.is_empty())
+                    && l.slice.is_none()
+                    && l.kind != LinkKind::Can
+                {
                     errors.push(E::ImpairmentWithoutSlice { link: l.id.clone() });
                 }
                 // `role: sensor`/`actuator` are deliberately silent here: §9 gives them two
