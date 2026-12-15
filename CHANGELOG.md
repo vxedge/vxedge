@@ -6,6 +6,11 @@ All notable changes to this repo are documented here. Format follows
 
 ## [Unreleased]
 
+### Changed
+
+- The Cloud Hypervisor backend was tested with v55.0 using the existing client, including root and
+  unprivileged guest networking tests. v55.0 requires Linux kernel 6.8 or newer.
+
 ### Security
 
 - `vxcapsule` pins Wasmtime 50.0.4 (from 50.0.3), which fixes RUSTSEC-2026-0633 to -0644 and -0646 to -0648.

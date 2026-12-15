@@ -323,7 +323,7 @@ fn tier2() -> Vec<Check> {
     // Optional: only `backend: cloud-hypervisor` needs it, and QEMU serves every other VM.
     c.push(check(
         2,
-        "Cloud Hypervisor (tested: v54.0)",
+        "Cloud Hypervisor (tested: v55.0)",
         false,
         present("cloud-hypervisor", &["--version"]),
         cmd_version("cloud-hypervisor", &["--version"]).unwrap_or_else(|| "not found".to_string()),
