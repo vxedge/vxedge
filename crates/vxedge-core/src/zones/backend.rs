@@ -338,7 +338,7 @@ pub(super) const ROOT_DISK: &str = "rootfs.img";
 /// The kernel's own address setting (`ip=<addr>:<server>:<gw>:<netmask>:<host>:<dev>:off`) for a guest
 /// whose init reads no `vx.ip=`. No gateway: the guest's slice is its one subnet.
 fn kernel_ip_param(np: &NodePlan) -> Option<String> {
-    let (addr, prefix) = np.ip_cidr.as_deref()?.split_once('/')?;
+    let (addr, prefix) = np.ip_cidr()?.split_once('/')?;
     let prefix: u32 = prefix.parse().ok().filter(|p| *p <= 32)?;
     let mask = std::net::Ipv4Addr::from(u32::MAX.checked_shl(32 - prefix).unwrap_or(0));
     Some(format!("ip={addr}:::{mask}:{}:eth0:off", np.node_id))
@@ -351,7 +351,7 @@ fn kernel_ip_param(np: &NodePlan) -> Option<String> {
 /// interface names, and takes its address from the kernel's `ip=`. The `vx.` markers stay, since
 /// the host scan finds a guest by them.
 fn kernel_cmdline_for(np: &NodePlan, arch: GuestArch, root_disk: bool) -> String {
-    let ip = np.ip_cidr.as_deref().unwrap_or("");
+    let ip = np.ip_cidr().unwrap_or("");
     let console = match arch {
         GuestArch::X86_64 => "ttyS0",
         GuestArch::Aarch64 | GuestArch::Armv7m => "ttyAMA0",
@@ -433,20 +433,23 @@ fn container_up(sh: &Shell, np: &NodePlan) -> Result<(), ZoneBackendError> {
 /// `eth0`, addresses it and brings it up. Idempotent: a port already moved is not looked for on
 /// the host again.
 fn attach_port(sh: &Shell, np: &NodePlan, ns: &str) -> Result<(), ZoneBackendError> {
-    if netlink::link_exists(sh.netns.as_deref(), &np.peer) {
-        netlink::move_to_netns(sh.netns.as_deref(), &np.peer, ns).map_err(|e| nl(np, e))?;
-        netlink::rename_link(Some(ns), &np.peer, "eth0").map_err(|e| nl(np, e))?;
+    let Some(port) = &np.ethernet else {
+        return netlink::link_up(Some(ns), "lo").map_err(|e| nl(np, e));
+    };
+    if netlink::link_exists(sh.netns.as_deref(), &port.peer) {
+        netlink::move_to_netns(sh.netns.as_deref(), &port.peer, ns).map_err(|e| nl(np, e))?;
+        netlink::rename_link(Some(ns), &port.peer, "eth0").map_err(|e| nl(np, e))?;
     } else if !netlink::link_exists(Some(ns), "eth0") {
         // Neither on the host nor in the namespace: the pair died with an earlier namespace
         // (`zone down`, or an infra container that was replaced), and only the gateway makes
         // ports.
         return Err(ZoneBackendError::PortGone {
             node: np.node_id.clone(),
-            port: np.peer.clone(),
+            port: port.peer.clone(),
         });
     }
     netlink::link_up(Some(ns), "lo").map_err(|e| nl(np, e))?;
-    for cidr in np.ip_cidr.iter().chain(&np.extra_cidrs) {
+    for cidr in port.ip_cidr.iter().chain(&port.extra_cidrs) {
         netlink::add_address(Some(ns), "eth0", cidr).map_err(|e| nl(np, e))?;
     }
     netlink::link_up(Some(ns), "eth0").map_err(|e| nl(np, e))?;
@@ -456,7 +459,10 @@ fn attach_port(sh: &Shell, np: &NodePlan, ns: &str) -> Result<(), ZoneBackendErr
 pub(super) fn container_down(sh: &Shell, np: &NodePlan) -> Result<(), ZoneBackendError> {
     // Asked before anything is removed: a port still on the gateway side (a node never brought
     // up) has no namespace to die with, so waiting for it would only time out.
-    let port_moved = port_netns(np).is_some_and(|ns| netlink::link_exists(Some(&ns), "eth0"));
+    let moved_port = np
+        .ethernet
+        .as_ref()
+        .filter(|_| port_netns(np).is_some_and(|ns| netlink::link_exists(Some(&ns), "eth0")));
     // Destroys the moved veth peer (and thus the bridge-side pair);
     // `vxedge up` re-creates endpoints idempotently.
     let ns = np.runtime_name();
@@ -469,9 +475,9 @@ pub(super) fn container_down(sh: &Shell, np: &NodePlan) -> Result<(), ZoneBacken
     // The kernel tears a namespace down asynchronously, so the host side of the pair outlives
     // the delete, usually by some milliseconds. Returning early lets an `up` straight after find the dying port, count it as already
     // there, and be left with none (`gateway_netns` failed this way on 2026-10-31).
-    if port_moved
+    if let Some(port) = moved_port
         && !wait_until(PORT_GONE_TIMEOUT, || {
-            !netlink::link_exists(sh.netns.as_deref(), &np.endpoint)
+            !netlink::link_exists(sh.netns.as_deref(), &port.endpoint)
         })
     {
         return Err(ZoneBackendError::Runtime {
@@ -480,7 +486,7 @@ pub(super) fn container_down(sh: &Shell, np: &NodePlan) -> Result<(), ZoneBacken
                 "gateway port `{}` still exists {} s after its namespace was removed. Something \
                  may be holding the namespace open (`ip netns identify`, or a process still \
                  inside it): stop it and re-run `zone down`",
-                np.endpoint,
+                port.endpoint,
                 PORT_GONE_TIMEOUT.as_secs()
             ),
         });
@@ -584,7 +590,7 @@ fn container_status(_sh: &Shell, np: &NodePlan) -> NodeState {
             None => return NodeState::Down,
         },
     };
-    if netlink::link_exists(Some(&ns), "eth0") {
+    if np.ethernet.is_none() || netlink::link_exists(Some(&ns), "eth0") {
         NodeState::Up
     } else {
         NodeState::Down
@@ -810,7 +816,7 @@ fn microvm_argv(
     let vhost = if q.vhost { ",vhost=on" } else { "" };
     let netdev = format!(
         "tap,id=n0,ifname={},script=no,downscript=no{vhost}",
-        np.endpoint
+        np.port().endpoint
     );
     let nic_model = if pci {
         "virtio-net-pci"
@@ -1169,7 +1175,7 @@ fn libvirt_domain_xml(np: &NodePlan, kernel: &str, initrd: &str) -> String {
     <console type='file'><source path='/tmp/{name}.serial.log'/><target type='serial' port='0'/></console>
   </devices>
 </domain>"#,
-        endpoint = np.endpoint,
+        endpoint = np.port().endpoint,
     )
 }
 
@@ -1218,7 +1224,7 @@ fn libvirt_status(np: &NodePlan) -> NodeState {
 /// drift. The parts that bind an implementor:
 ///
 /// - **Attachment is identical across backends.** The gateway has already created this node's
-///   port (`NodePlan.endpoint`/`peer`); a backend consumes it and never names or renames an
+///   port (`NodePlan.ethernet`); a backend consumes it and never names or renames an
 ///   interface itself. Interface names come from the device id (`gateway::ifnames`), so a
 ///   backend deriving one would be a second implementation of a rule that must have exactly one.
 /// - **`up` and `down` are idempotent and converge.** Running `up` on a live node is a no-op,
@@ -1534,13 +1540,15 @@ mod tests {
             node_id: format!("node-never-{}", std::process::id()),
             role: crate::model::DeviceRole::Ecu,
             backend: Backend::Container,
-            endpoint: "vz-never".into(),
-            peer: "vzp-never".into(),
-            kind: crate::gateway::plan::EndpointKind::Veth,
-            vlan: 101,
-            slice: Some("adas".into()),
-            ip_cidr: Some("10.101.0.9/24".into()),
-            extra_cidrs: Vec::new(),
+            ethernet: Some(crate::zones::plan::EthernetPort {
+                endpoint: "vz-never".into(),
+                peer: "vzp-never".into(),
+                kind: crate::gateway::plan::EndpointKind::Veth,
+                vlan: 101,
+                slice: Some("adas".into()),
+                ip_cidr: Some("10.101.0.9/24".into()),
+                extra_cidrs: Vec::new(),
+            }),
             bundle: None,
             remote_bundle: None,
             image: Some(PAUSE_IMAGE.into()),
@@ -1554,9 +1562,14 @@ mod tests {
     fn microvm_node(bundle: Option<std::path::PathBuf>) -> NodePlan {
         NodePlan {
             backend: Backend::QemuMicrovm,
-            endpoint: "vz-arm".into(),
-            peer: "vz-arm".into(),
-            kind: crate::gateway::plan::EndpointKind::Tap,
+            ethernet: image_node()
+                .ethernet
+                .map(|port| crate::zones::plan::EthernetPort {
+                    endpoint: "vz-arm".into(),
+                    peer: "vz-arm".into(),
+                    kind: crate::gateway::plan::EndpointKind::Tap,
+                    ..port
+                }),
             bundle,
             image: None,
             ..image_node()
@@ -2271,7 +2284,7 @@ mod tests {
         std::fs::write(dir.path().join("vmlinuz"), b"k").unwrap();
         std::fs::write(dir.path().join(ROOT_DISK), b"disk").unwrap();
         let mut np = microvm_node(Some(dir.path().to_path_buf()));
-        np.ip_cidr = Some("10.130.0.21/24".into());
+        np.ethernet.as_mut().unwrap().ip_cidr = Some("10.130.0.21/24".into());
         let (kernel, initrd) = microvm_bundle_paths(&np).expect("no initrd needed");
         let argv = microvm_argv(
             &np,
@@ -2360,7 +2373,7 @@ mod tests {
             ("10.1.2.3/33", None),
             ("10.1.2.3", None),
         ] {
-            np.ip_cidr = Some(cidr.into());
+            np.ethernet.as_mut().unwrap().ip_cidr = Some(cidr.into());
             let got = kernel_ip_param(&np);
             match want {
                 Some(prefix) => assert!(

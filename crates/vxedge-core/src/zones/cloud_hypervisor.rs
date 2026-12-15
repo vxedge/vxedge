@@ -87,7 +87,7 @@ fn vm_config(np: &NodePlan, kernel: String, initrd: String, serial: &Path) -> Vm
     payload.cmdline = Some(kernel_cmdline(np));
 
     let mut net = NetConfig::new();
-    net.tap = Some(np.endpoint.clone());
+    net.tap = Some(np.port().endpoint.clone());
     net.mac = Some(np.guest_mac());
 
     let mut serial_console = SerialConfig::new(ConsoleMode::File);
@@ -340,7 +340,7 @@ pub(super) fn up(sh: &Shell, np: &NodePlan, runtime_dir: &Path) -> Result<(), Zo
             format!(
                 "`{VMM}` refused the guest: {e}. If it names the tap, check `{}` exists and \
                  belongs to this user (`ip -d link show`, `vxedge up` creates it). See `{}`.",
-                np.endpoint,
+                np.port().endpoint,
                 log.display()
             ),
         ));
@@ -385,13 +385,15 @@ mod tests {
             node_id: "node-ch-01".into(),
             role: DeviceRole::Ecu,
             backend: Backend::CloudHypervisor,
-            endpoint: "vxtap0".into(),
-            peer: "vxtap0".into(),
-            kind: EndpointKind::Tap,
-            vlan: 101,
-            slice: Some("adas".into()),
-            ip_cidr: Some("10.101.0.2/24".into()),
-            extra_cidrs: Vec::new(),
+            ethernet: Some(crate::zones::plan::EthernetPort {
+                endpoint: "vxtap0".into(),
+                peer: "vxtap0".into(),
+                kind: EndpointKind::Tap,
+                vlan: 101,
+                slice: Some("adas".into()),
+                ip_cidr: Some("10.101.0.2/24".into()),
+                extra_cidrs: Vec::new(),
+            }),
             bundle: None,
             remote_bundle: None,
             image: None,

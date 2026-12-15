@@ -112,7 +112,11 @@ fn foreign(
     guests: impl Iterator<Item = (Option<Instance>, String)>,
     nodes: &[NodePlan],
 ) -> Vec<String> {
-    let own_ports: BTreeSet<&str> = nodes.iter().map(|n| n.endpoint.as_str()).collect();
+    let own_ports: BTreeSet<&str> = nodes
+        .iter()
+        .filter_map(|n| n.ethernet.as_ref())
+        .map(|p| p.endpoint.as_str())
+        .collect();
     let runtime_names: Vec<String> = nodes.iter().map(NodePlan::runtime_name).collect();
     let own_nodes: BTreeSet<&str> = nodes
         .iter()

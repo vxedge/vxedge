@@ -118,15 +118,16 @@ pub fn node_backend(backend: Backend) -> NodeBackend {
 /// One node as the workspace plans it: the typed form of [`node_detail`].
 pub fn node_spec(np: &NodePlan) -> NodeSpec {
     let backend = node_backend(np.backend);
+    let port = np.ethernet.as_ref();
     NodeSpec {
         vxid: np.node_id.clone(),
         zone: np.zone_id.clone(),
         role: role_name(np.role).to_string(),
         backend: backend as i32,
-        port: np.endpoint.clone(),
-        peer: np.peer.clone(),
-        vlan: u32::from(np.vlan),
-        slice: np.slice.clone().unwrap_or_default(),
+        port: port.map(|p| p.endpoint.clone()).unwrap_or_default(),
+        peer: port.map(|p| p.peer.clone()).unwrap_or_default(),
+        vlan: port.map(|p| u32::from(p.vlan)).unwrap_or_default(),
+        slice: np.slice().unwrap_or_default().to_string(),
         payload: Some(node_payload(np)),
         qemu: (np.backend == Backend::QemuMicrovm).then(|| QemuOptions {
             machine: np.qemu.machine.as_str().to_string(),
@@ -140,9 +141,12 @@ pub fn node_spec(np: &NodePlan) -> NodeSpec {
 /// IFNAMSIZ, so `vz0-node-a-c06a` is not something an operator reconstructs by eye. For a
 /// container-backed node the useful half is the peer: that is the end campaign scripts address.
 fn node_detail(np: &NodePlan) -> String {
+    let Some(port) = &np.ethernet else {
+        return format!("zone={} backend={:?} port=none", np.zone_id, np.backend);
+    };
     format!(
         "zone={} backend={:?} port={} peer={} vlan={}",
-        np.zone_id, np.backend, np.endpoint, np.peer, np.vlan
+        np.zone_id, np.backend, port.endpoint, port.peer, port.vlan
     )
 }
 

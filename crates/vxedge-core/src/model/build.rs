@@ -1962,11 +1962,11 @@ parts:
         let gw = GatewayPlan::from_model(&model, crate::instance::Instance::FIRST).unwrap();
         let nodes = plan_nodes_from_model(&model, &gw, &tmp).unwrap();
         let node_a = nodes.iter().find(|n| n.node_id == "node-a").unwrap();
-        assert_eq!(node_a.ip_cidr.as_deref(), Some("10.101.0.11/24"));
+        assert_eq!(node_a.ip_cidr(), Some("10.101.0.11/24"));
         // …and an unaddressed attachment stays unaddressed, so a vehicle that pins nothing keeps
         // working across experiments with different subnets.
         let node_b = nodes.iter().find(|n| n.node_id == "node-b").unwrap();
-        assert_eq!(node_b.ip_cidr, None);
+        assert_eq!(node_b.ip_cidr(), None);
         std::fs::remove_dir_all(&tmp).ok();
     }
 

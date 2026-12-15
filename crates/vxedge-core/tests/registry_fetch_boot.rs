@@ -51,13 +51,15 @@ fn remote_plan() -> NodePlan {
         backend: Backend::QemuMicrovm,
         // Deliberately a tap that does not exist — see module doc. `microvm_up` is expected to
         // fail *here*, after fetch/bundle resolution has already succeeded.
-        endpoint: "vx-nonexistent-tap".into(),
-        peer: "vx-nonexistent-tap".into(),
-        kind: vxedge_core::gateway::plan::EndpointKind::Tap,
-        vlan: 101,
-        slice: Some("adas".into()),
-        ip_cidr: None,
-        extra_cidrs: Vec::new(),
+        ethernet: Some(vxedge_core::zones::plan::EthernetPort {
+            endpoint: "vx-nonexistent-tap".into(),
+            peer: "vx-nonexistent-tap".into(),
+            kind: vxedge_core::gateway::plan::EndpointKind::Tap,
+            vlan: 101,
+            slice: Some("adas".into()),
+            ip_cidr: None,
+            extra_cidrs: Vec::new(),
+        }),
         bundle: None,
         remote_bundle: Some((REFERENCE.to_string(), DIGEST.to_string())),
         image: None,
