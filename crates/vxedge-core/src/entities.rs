@@ -185,7 +185,7 @@ pub fn entities_with(model: &Experiment, host_targets: &[String]) -> Vec<EntityR
     let mut host = record(HOST.to_string(), Kind::Host);
     let measurements = model.measurements.iter().map(|m| {
         let mut r = record(m.entity(), Kind::Measurement);
-        r.role = Some(m.kind.as_str().to_string());
+        r.role = Some(m.kind().as_str().to_string());
         r
     });
     for t in host_targets {

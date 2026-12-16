@@ -562,7 +562,7 @@ pub fn lock(root: &Path, locked_with: &str) -> Result<Lock, PkgError> {
             .map(str::to_string)
             // A check tool is no placement either: its step runs it by the reference it names.
             .chain(crate::checks::tool_images(model));
-        for url in model.placements().map(|p| p.image.url.clone()).chain(fiveg) {
+        for url in model.member_images().map(str::to_string).chain(fiveg) {
             let url = &url;
             if url.starts_with("localhost/") || url.starts_with("local/") {
                 continue;
@@ -755,8 +755,8 @@ fn inside(path: &str) -> Option<String> {
 }
 
 /// The local paths the documents at `paths` reference: every `ref` or `artifacts` string that
-/// starts with `./` (parts and artifact stores), and a road's `network` and a scenario's
-/// `storyboard` (their OpenDRIVE and OpenSCENARIO files), each as a `/`-separated path inside
+/// starts with `./` (parts and artifact stores), a road's `network` and a scenario's
+/// `storyboard` (their OpenDRIVE and OpenSCENARIO files), and a vehicle's CAN `dbc` files, each as a `/`-separated path inside
 /// the folder. A path that would leave the folder is ignored: a document cannot vendor what is
 /// outside it.
 fn referenced_local_paths(paths: &[PathBuf]) -> Vec<String> {
@@ -799,6 +799,12 @@ fn referenced_local_paths(paths: &[PathBuf]) -> Vec<String> {
                 if let Some(rel) = file.and_then(|f| f.as_str()).and_then(inside) {
                     out.insert(rel);
                 }
+                let links = v.get("links").and_then(|l| l.as_sequence());
+                let dbcs = links.into_iter().flatten().filter_map(|link| {
+                    let path = link.get("dbc")?.as_str()?;
+                    inside(path)
+                });
+                out.extend(dbcs);
             }
         }
     }
@@ -1034,7 +1040,7 @@ pub fn local_refs(root: &Path) -> Vec<String> {
         .filter_map(|f| f.part.as_ref())
         .filter(|p| p.kind == PartKind::Container)
         .map(|p| p.reference.clone())
-        .chain(model.placements().map(|p| p.image.url.clone()));
+        .chain(model.member_images().map(str::to_string));
     for image in images.filter(|i| i.starts_with("localhost/")) {
         refs.insert(format!("{image} (built per host)"));
     }

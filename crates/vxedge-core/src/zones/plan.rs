@@ -5,6 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::can::CanAttachment;
 use crate::gateway::plan::{EndpointKind, GatewayPlan};
 use crate::model::{Backend, DeviceRole, QemuOptions};
 
@@ -61,6 +62,24 @@ pub enum ZonePlanError {
          veth or by tap. Add `backend: container|qemu-microvm|libvirt|cloud-hypervisor|wasm-capsule|attach|qemu-mcu`."
     )]
     DeviceWithoutBackend(String),
+    #[error(transparent)]
+    CanName(#[from] crate::can::NameCollision),
+}
+
+/// A node's attachment to the gateway: one bridge access port and what it carries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EthernetPort {
+    /// Bridge access port (tap for VMs; veth host side for containers).
+    pub endpoint: String,
+    /// Veth peer that moves into the container netns (== endpoint for taps).
+    pub peer: String,
+    pub kind: EndpointKind,
+    pub vlan: u16,
+    pub slice: Option<String>,
+    /// Node address (CIDR) from the manifest, if declared.
+    pub ip_cidr: Option<String>,
+    /// Further addresses on the same port, after `ip_cidr` (a container node carries them all).
+    pub extra_cidrs: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,17 +95,11 @@ pub struct NodePlan {
     /// provisioned.
     pub role: DeviceRole,
     pub backend: Backend,
-    /// Bridge access port (tap for VMs; veth host side for containers).
-    pub endpoint: String,
-    /// Veth peer that moves into the container netns (== endpoint for taps).
-    pub peer: String,
-    pub kind: EndpointKind,
-    pub vlan: u16,
-    pub slice: Option<String>,
-    /// Node address (CIDR) from the manifest, if declared.
-    pub ip_cidr: Option<String>,
-    /// Further addresses on the same port, after `ip_cidr` (a container node carries them all).
-    pub extra_cidrs: Vec<String>,
+    /// The node's port on the gateway. Only a `container` node may have none: an ECU whose one
+    /// connection is a CAN bus (`ARCHITECTURE.md` §6.0.1).
+    pub ethernet: Option<EthernetPort>,
+    /// The node's ends of CAN buses. Empty on every backend but `container`.
+    pub can: Vec<CanAttachment>,
     /// For vm/rtimage kinds: guest bundle dir (vmlinuz + initrd.img or `rootfs.img`; `firmware.elf`
     /// for qemu-mcu),
     /// resolved against the manifest's directory when relative.
@@ -129,6 +142,23 @@ pub fn runtime_name_of(instance: crate::instance::Instance, node_id: &str) -> St
 }
 
 impl NodePlan {
+    /// The gateway port of a node that always has one: every backend but `container`.
+    pub fn port(&self) -> &EthernetPort {
+        self.ethernet
+            .as_ref()
+            .expect("plan invariant: only a container node has no gateway port")
+    }
+
+    /// Node address (CIDR) from the manifest, if the node has a port and declares one.
+    pub fn ip_cidr(&self) -> Option<&str> {
+        self.ethernet.as_ref()?.ip_cidr.as_deref()
+    }
+
+    /// The slice the node's port is on, if it has one.
+    pub fn slice(&self) -> Option<&str> {
+        self.ethernet.as_ref()?.slice.as_deref()
+    }
+
     /// Stable, IFNAMSIZ-safe-ish runtime name (netns / domain / pidfile).
     pub fn runtime_name(&self) -> String {
         runtime_name_of(self.instance, &self.node_id)
@@ -295,23 +325,7 @@ pub fn plan_nodes_from_model(
                 // runner starts itself inside the named netns — the contract every shipped
                 // workspace relies on, so it stays the default.
                 let (image, run) = match backend {
-                    Backend::Container => {
-                        let images: Vec<&crate::model::Part> = entity
-                            .functions_on(&device.id)
-                            .filter_map(|f| f.part.as_ref())
-                            .filter(|part| part.is_oci_payload())
-                            .collect();
-                        if images.len() > 1 {
-                            return Err(ZonePlanError::AmbiguousImage {
-                                device: device.id.clone(),
-                                count: images.len(),
-                            });
-                        }
-                        match images.first() {
-                            Some(part) => (Some(part.image_ref()), part.run.clone()),
-                            None => (None, crate::model::PartRun::default()),
-                        }
-                    }
+                    Backend::Container => container_payload(entity, device)?,
                     Backend::Libvirt
                     | Backend::QemuMicrovm
                     | Backend::CloudHypervisor
@@ -355,7 +369,7 @@ pub fn plan_nodes_from_model(
                 if let Some(first) = plans.iter().find(|p| p.node_id == device.id) {
                     return Err(ZonePlanError::MultiHomed {
                         device: device.id.clone(),
-                        first: first.slice.clone().unwrap_or_default(),
+                        first: first.slice().unwrap_or_default().to_string(),
                         second: ep.slice.clone().unwrap_or_default(),
                     });
                 }
@@ -366,33 +380,93 @@ pub fn plan_nodes_from_model(
                     instance: gateway.instance,
                     role: device.role,
                     backend,
-                    endpoint: ep.name.clone(),
-                    peer: ep.peer.clone(),
-                    kind: ep.kind,
-                    vlan: ep.vlan,
-                    slice: ep.slice.clone(),
-                    ip_cidr: endpoint.ip_cidr.clone(),
-                    extra_cidrs: endpoint.extra_cidrs.clone(),
+                    ethernet: Some(EthernetPort {
+                        endpoint: ep.name.clone(),
+                        peer: ep.peer.clone(),
+                        kind: ep.kind,
+                        vlan: ep.vlan,
+                        slice: ep.slice.clone(),
+                        ip_cidr: endpoint.ip_cidr.clone(),
+                        extra_cidrs: endpoint.extra_cidrs.clone(),
+                    }),
                     bundle,
                     remote_bundle,
                     module,
                     image,
                     run,
+                    can: crate::can::attachments(entity, device, gateway.instance),
                     pinned_cpus: device.pinned_cpus.clone(),
                     qemu: device.qemu,
                 });
             }
+            plans.extend(can_only_node(entity, device, gateway.instance, &plans)?);
         }
     }
     // Every gateway endpoint must have found a node: an endpoint with nothing to attach would
     // leave a bridge port dangling, shaped and counted but connected to nothing.
-    if plans.len() != gateway.endpoints.len() {
+    let ports = plans.iter().filter(|p| p.ethernet.is_some()).count();
+    if ports != gateway.endpoints.len() {
         return Err(ZonePlanError::EndpointMismatch {
             gateway: gateway.endpoints.len(),
-            zones: plans.len(),
+            zones: ports,
         });
     }
+    if let Some(collision) = crate::can::name_collision(exp, gateway.instance) {
+        return Err(collision.into());
+    }
     Ok(plans)
+}
+
+/// A container device's OCI payload and how it starts, or neither when it runs host processes.
+fn container_payload(
+    entity: &crate::model::Entity,
+    device: &crate::model::Device,
+) -> Result<(Option<String>, crate::model::PartRun), ZonePlanError> {
+    let images: Vec<&crate::model::Part> = entity
+        .functions_on(&device.id)
+        .filter_map(|f| f.part.as_ref())
+        .filter(|part| part.is_oci_payload())
+        .collect();
+    match images.as_slice() {
+        [] => Ok((None, crate::model::PartRun::default())),
+        [part] => Ok((Some(part.image_ref()), part.run.clone())),
+        many => Err(ZonePlanError::AmbiguousImage {
+            device: device.id.clone(),
+            count: many.len(),
+        }),
+    }
+}
+
+/// The node of a device that has a CAN bus and no gateway port: an ECU behind a zone controller.
+/// `None` for a device with no bus, or one already planned from its slice link. The model refuses
+/// a bus on any backend but `container`, so no other is planned here.
+fn can_only_node(
+    entity: &crate::model::Entity,
+    device: &crate::model::Device,
+    instance: crate::instance::Instance,
+    planned: &[NodePlan],
+) -> Result<Option<NodePlan>, ZonePlanError> {
+    let can = crate::can::attachments(entity, device, instance);
+    if can.is_empty() || planned.iter().any(|p| p.node_id == device.id) {
+        return Ok(None);
+    }
+    let (image, run) = container_payload(entity, device)?;
+    Ok(Some(NodePlan {
+        zone_id: device.zone.clone().unwrap_or_else(|| device.id.clone()),
+        node_id: device.id.clone(),
+        instance,
+        role: device.role,
+        backend: Backend::Container,
+        ethernet: None,
+        can,
+        bundle: None,
+        module: None,
+        remote_bundle: None,
+        image,
+        run,
+        pinned_cpus: device.pinned_cpus.clone(),
+        qemu: device.qemu,
+    }))
 }
 
 /// Local bundle directories the plan will boot that are not on disk (or lack `vmlinuz`, or both
@@ -553,16 +627,16 @@ parts:
         assert_eq!(plans.len(), 2);
         assert_eq!(plans[0].node_id, "node-a");
         assert_eq!(plans[0].backend, Backend::QemuMicrovm);
-        assert_eq!(plans[0].kind, EndpointKind::Tap);
-        assert_eq!(plans[0].endpoint, "vz0-node-a");
+        assert_eq!(plans[0].port().kind, EndpointKind::Tap);
+        assert_eq!(plans[0].port().endpoint, "vz0-node-a");
         assert_eq!(
             plans[0].bundle.as_deref(),
             Some(Path::new("/manifests/./images/linux-probe/bundle"))
         );
-        assert_eq!(plans[0].ip_cidr.as_deref(), Some("10.101.0.2/24"));
+        assert_eq!(plans[0].ip_cidr(), Some("10.101.0.2/24"));
         assert_eq!(plans[1].backend, Backend::Container);
-        assert_eq!(plans[1].kind, EndpointKind::Veth);
-        assert_eq!(plans[1].peer, "vp0-node-b");
+        assert_eq!(plans[1].port().kind, EndpointKind::Veth);
+        assert_eq!(plans[1].port().peer, "vp0-node-b");
         assert_eq!(plans[1].runtime_name(), "vx0-node-b");
         // Both devices in this fixture are `role: ecu` — the role a plan reports is not
         // guessed or defaulted, it comes straight from the device declaration.

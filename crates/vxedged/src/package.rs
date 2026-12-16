@@ -527,12 +527,12 @@ pub(crate) fn inspect(
                 .iter()
                 .map(|m| PackageMeasurement {
                     id: m.id.clone(),
-                    kind: m.kind.as_str().to_string(),
+                    kind: m.kind().as_str().to_string(),
                     from: m.from.clone(),
                     to: m.to.clone(),
-                    slice: m.slice.clone(),
+                    slice: m.slice_in(&model).unwrap_or_default(),
                     rate_pps: m.rate_pps,
-                    payload_bytes: m.payload_bytes,
+                    payload_bytes: m.payload_bytes().unwrap_or_default(),
                     entity: m.entity(),
                 })
                 .collect();

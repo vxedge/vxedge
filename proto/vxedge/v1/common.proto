@@ -53,6 +53,8 @@ enum ResourceKind {
   RESOURCE_KIND_MEASUREMENT = 10;
   // A `network.time_sync` follower's `ptp4l`, in its device's container group.
   RESOURCE_KIND_TIME_SYNC = 11;
+  // A `kind: can` link's gateway, in its device's container group. Its id is the link's.
+  RESOURCE_KIND_CAN_GATEWAY = 12;
 }
 
 enum ResourceState {

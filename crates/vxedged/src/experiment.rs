@@ -700,6 +700,141 @@ impl Handles {
         Ok(components)
     }
 
+    /// Every CAN gateway of the vehicles' `gateways`, as one more member of its device's
+    /// container group. Only `up` reads the DBC: it resolves the routes, starts the gateway with
+    /// them and records them in the run's directory. `down` needs the names alone, so it works
+    /// after the file changed or went. Down is best-effort and reports the first failure.
+    pub(crate) async fn stage_can_gateways(
+        &self,
+        model: &vxedge_core::model::Experiment,
+        dir: Option<&Path>,
+        up: bool,
+        p: &Progress,
+        run: &crate::scope::RunCtx,
+    ) -> Result<String, JobFailure> {
+        let fail = |e: String| JobFailure::from(format!("CAN gateway: {e}"));
+        let mut members = can_gateway_members(model, dir, run.scope.instance).map_err(fail)?;
+        if members.is_empty() {
+            return Ok("no CAN gateway declared".into());
+        }
+        let record = run.scope.dir.join(vxedge_core::can::RUN_RECORD);
+        if up {
+            let (m, d) = (model.clone(), dir.map(Path::to_path_buf));
+            let instance = run.scope.instance;
+            let plan = tokio::task::spawn_blocking(move || can_plan(&m, d.as_deref(), instance))
+                .await
+                .map_err(|e| fail(format!("task panicked: {e}")))?
+                .map_err(fail)?;
+            for ((_, declared), planned) in members.iter_mut().zip(&plan.gateways) {
+                declared.spec = planned.spec();
+            }
+            let json = serde_json::to_vec_pretty(&plan).map_err(|e| fail(e.to_string()))?;
+            std::fs::write(&record, json)
+                .map_err(|e| fail(format!("cannot write {}: {e}", record.display())))?;
+        }
+        let count = members.len();
+        let mut first_failure = None;
+        for (node, gateway) in members {
+            let (id, bus, on, spec) = (gateway.id, gateway.bus, gateway.device, gateway.spec);
+            let verb = if up { "up" } else { "down" };
+            p.update(72, &format!("CAN gateway {id} on {on} ({verb})"));
+            self.svcs.audit.record(
+                if up {
+                    "CanGateway.Up"
+                } else {
+                    "CanGateway.Down"
+                },
+                serde_json::json!({
+                    "member": spec.name, "gateway": id, "bus": bus, "on": on, "image": spec.image,
+                }),
+            );
+            let shell = self.zones.shell.clone();
+            let runtime_dir = run.scope.dir.clone();
+            let (probe_node, probe_spec) = (node.clone(), spec.clone());
+            let change = async move {
+                tokio::task::spawn_blocking(move || {
+                    if up {
+                        vxedge_core::zones::member_up(&shell, &node, &runtime_dir, &spec)
+                    } else {
+                        vxedge_core::zones::member_down(&node, &spec)
+                    }
+                    .map_err(|e| e.to_string())
+                })
+                .await
+                .map_err(|e| format!("task panicked: {e}"))?
+            };
+            let result = if up {
+                let running = || {
+                    let (node, spec) = (probe_node.clone(), probe_spec.clone());
+                    async move {
+                        tokio::task::spawn_blocking(move || still_running(&node, &spec))
+                            .await
+                            .unwrap_or(false)
+                    }
+                };
+                start_then_confirm(change, running, START_WINDOW).await
+            } else {
+                change.await
+            };
+            match result {
+                Ok(_) => {
+                    let (kind, what) = if up {
+                        (EventKind::CanGatewayUp, "up")
+                    } else {
+                        (EventKind::CanGatewayDown, "stopped")
+                    };
+                    let msg = format!("CAN gateway `{id}` of bus `{bus}` {what} on `{on}`");
+                    self.engine.events().emit(kind, &id, &msg);
+                }
+                Err(e) if up => return Err(fail(format!("`{id}` on `{on}`: {e}"))),
+                Err(e) => {
+                    first_failure.get_or_insert(fail(format!("`{id}` on `{on}`: {e}")));
+                }
+            }
+        }
+        match first_failure {
+            Some(failure) => Err(failure),
+            None => {
+                if !up {
+                    // Missing when no `up` got this far.
+                    let _ = std::fs::remove_file(&record);
+                }
+                Ok(format!("{count} CAN gateway(s)"))
+            }
+        }
+    }
+
+    /// Each CAN gateway as a status component, observed through Podman. The buses themselves are
+    /// part of their nodes' state: a node whose end is missing is not up.
+    pub(crate) async fn can_gateway_components(
+        &self,
+        model: &vxedge_core::model::Experiment,
+        dir: Option<&Path>,
+        run: &crate::scope::RunCtx,
+    ) -> Result<Vec<ResourceStatus>, Status> {
+        let members = can_gateway_members(model, dir, run.scope.instance)
+            .map_err(|e| crate::errors::precondition(crate::errors::R::WorkspaceInvalid, e))?;
+        let mut components = Vec::new();
+        for (node, gateway) in members {
+            let detail = format!(
+                "CAN gateway of bus `{}` on `{}`: {}",
+                gateway.bus, gateway.device, gateway.spec.image
+            );
+            let state = tokio::task::spawn_blocking(move || {
+                vxedge_core::zones::member_status(&node, &gateway.spec)
+            })
+            .await
+            .map_err(|e| Status::internal(format!("status task panicked: {e}")))?;
+            components.push(crate::status::resource_status(
+                &gateway.id,
+                ResourceKind::CanGateway,
+                &state,
+                detail,
+            ));
+        }
+        Ok(components)
+    }
+
     /// The databroker as a status component, observed through Podman. `None` when none is
     /// declared.
     pub(crate) async fn signal_plane_component(
@@ -825,6 +960,59 @@ fn time_sync_members(
             Ok((node, spec))
         })
         .collect()
+}
+
+/// Whether a member just started is running. Podman gets a second and a third chance to answer: a
+/// question it fails to answer says nothing about the member. Blocking.
+fn still_running(node: &NodePlan, spec: &ContainerSpec) -> bool {
+    for _ in 0..3 {
+        match vxedge_core::zones::member_running(node, spec) {
+            Ok(running) => return running,
+            Err(e) => {
+                tracing::warn!(member = %spec.name, node = %node.node_id, error = %e,
+                    "cannot ask Podman whether the member runs");
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        }
+    }
+    false
+}
+
+/// Each declared CAN gateway with the node whose group it joins.
+fn can_gateway_members(
+    model: &vxedge_core::model::Experiment,
+    dir: Option<&Path>,
+    instance: vxedge_core::instance::Instance,
+) -> Result<Vec<(NodePlan, vxedge_core::can::DeclaredGateway)>, String> {
+    let declared = vxedge_core::can::declared_gateways(model);
+    if declared.is_empty() {
+        return Ok(Vec::new());
+    }
+    let gateway = GatewayPlan::from_model(model, instance).map_err(|e| e.to_string())?;
+    let nodes = vxedge_core::zones::plan_nodes_from_model(
+        model,
+        &gateway,
+        dir.unwrap_or_else(|| Path::new(".")),
+    )
+    .map_err(|e| e.to_string())?;
+    declared
+        .into_iter()
+        .map(|g| {
+            let node = nodes.iter().find(|n| n.node_id == g.device).cloned();
+            let node = node.ok_or_else(|| format!("`{}` has no node plan", g.device))?;
+            Ok((node, g))
+        })
+        .collect()
+}
+
+/// The CAN gateways with their routes read from the package's DBC files. Blocking: it reads files.
+pub(crate) fn can_plan(
+    model: &vxedge_core::model::Experiment,
+    dir: Option<&Path>,
+    instance: vxedge_core::instance::Instance,
+) -> Result<vxedge_core::can::CanPlan, String> {
+    let gateway = GatewayPlan::from_model(model, instance).map_err(|e| e.to_string())?;
+    vxedge_core::can::CanPlan::load(dir, model, &gateway).map_err(|e| e.to_string())
 }
 
 /// The databroker's node and container, if this workspace declares a signal plane.
@@ -1026,6 +1214,13 @@ impl ExperimentService for ExperimentSvc {
                         );
                     }
                     p.checkpoint()?;
+                    if wants(&stages, ExperimentStage::CanGateway) {
+                        done.push(
+                            svc.stage_can_gateways(&model, dir.as_deref(), true, &p, &run)
+                                .await?,
+                        );
+                    }
+                    p.checkpoint()?;
                     if wants(&stages, ExperimentStage::SignalPlane) {
                         done.push(
                             svc.stage_signal_plane(&model, dir.as_deref(), true, &p, &run)
@@ -1119,6 +1314,13 @@ impl ExperimentService for ExperimentSvc {
                     if wants(&stages, ExperimentStage::SignalPlane)
                         && let Err(e) = svc
                             .stage_signal_plane(&model, dir.as_deref(), false, &p, &run)
+                            .await
+                    {
+                        failures.push(e);
+                    }
+                    if wants(&stages, ExperimentStage::CanGateway)
+                        && let Err(e) = svc
+                            .stage_can_gateways(&model, dir.as_deref(), false, &p, &run)
                             .await
                     {
                         failures.push(e);
@@ -1260,6 +1462,11 @@ impl ExperimentService for ExperimentSvc {
         components.extend(
             self.handles
                 .time_sync_components(&model, dir.as_deref(), &run)
+                .await?,
+        );
+        components.extend(
+            self.handles
+                .can_gateway_components(&model, dir.as_deref(), &run)
                 .await?,
         );
 

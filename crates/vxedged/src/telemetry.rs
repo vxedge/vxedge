@@ -271,7 +271,7 @@ impl TelemetryService for TelemetrySvc {
                 workspace.join(p)
             }
         };
-        let mut images: Vec<String> = model.placements().map(|p| p.image.url.clone()).collect();
+        let mut images: Vec<String> = model.member_images().map(str::to_string).collect();
         images.extend(model.entities.iter().flat_map(|e| {
             e.functions
                 .values()

@@ -125,7 +125,7 @@ fn opt_escape(value: &str) -> String {
 
 /// The firmware's command line as semihosting arguments: one `arg=` per word.
 pub(super) fn semihosting_config(np: &NodePlan) -> String {
-    let ip = np.ip_cidr.as_deref().unwrap_or("");
+    let ip = np.ip_cidr().unwrap_or("");
     let mut config = String::from("enable=on,target=native");
     for word in [
         format!("vx.ip={ip}"),
@@ -153,7 +153,7 @@ pub(super) fn argv(
     );
     let nic = format!(
         "tap,ifname={},script=no,downscript=no,model={},mac={}",
-        opt_escape(&np.endpoint),
+        opt_escape(&np.port().endpoint),
         board.nic_model(),
         np.guest_mac()
     );
@@ -214,13 +214,16 @@ mod tests {
             node_id: "ecu-m3".into(),
             role: crate::model::DeviceRole::Ecu,
             backend: Backend::QemuMcu,
-            endpoint: "vz-ecu-m3".into(),
-            peer: "vz-ecu-m3".into(),
-            kind: crate::gateway::plan::EndpointKind::Tap,
-            vlan: 101,
-            slice: Some("adas".into()),
-            ip_cidr: Some("10.20.1.21/24".into()),
-            extra_cidrs: Vec::new(),
+            ethernet: Some(crate::zones::plan::EthernetPort {
+                endpoint: "vz-ecu-m3".into(),
+                peer: "vz-ecu-m3".into(),
+                kind: crate::gateway::plan::EndpointKind::Tap,
+                vlan: 101,
+                slice: Some("adas".into()),
+                ip_cidr: Some("10.20.1.21/24".into()),
+                extra_cidrs: Vec::new(),
+            }),
+            can: Vec::new(),
             bundle: Some(dir.to_path_buf()),
             module: None,
             remote_bundle: None,

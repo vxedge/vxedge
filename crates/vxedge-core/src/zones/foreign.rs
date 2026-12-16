@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use super::plan::NodePlan;
-use crate::gateway::ifnames::access_port_instance;
+use crate::gateway::ifnames::{access_port_instance, can_end_instance};
 use crate::instance::Instance;
 
 const GUEST_MARKER: &str = "vx.node=";
@@ -112,7 +112,17 @@ fn foreign(
     guests: impl Iterator<Item = (Option<Instance>, String)>,
     nodes: &[NodePlan],
 ) -> Vec<String> {
-    let own_ports: BTreeSet<&str> = nodes.iter().map(|n| n.endpoint.as_str()).collect();
+    let own_ports: BTreeSet<&str> = nodes
+        .iter()
+        .filter_map(|n| n.ethernet.as_ref())
+        .map(|p| p.endpoint.as_str())
+        .chain(
+            nodes
+                .iter()
+                .flat_map(|n| &n.can)
+                .flat_map(|c| [c.host_end.as_str(), c.peer_end.as_str()]),
+        )
+        .collect();
     let runtime_names: Vec<String> = nodes.iter().map(NodePlan::runtime_name).collect();
     let own_nodes: BTreeSet<&str> = nodes
         .iter()
@@ -120,7 +130,11 @@ fn foreign(
         .chain(runtime_names.iter().map(String::as_str))
         .collect();
     let ports = links
-        .filter(|l| access_port_instance(l).is_some_and(|slot| in_view(slot, instance)))
+        .filter(|l| {
+            access_port_instance(l)
+                .or_else(|| can_end_instance(l))
+                .is_some_and(|slot| in_view(slot, instance))
+        })
         .filter(|l| !own_ports.contains(l.as_str()))
         .map(|l| format!("port {l}"));
     let guests = guests

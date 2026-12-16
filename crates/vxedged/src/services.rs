@@ -285,6 +285,14 @@ where
         .map_err(|e| E::from(format!("gateway task panicked: {e}")))?
 }
 
+/// What a node's up or down event says about where it runs.
+fn node_event(np: &vxedge_core::zones::NodePlan) -> String {
+    match &np.ethernet {
+        Some(p) => format!("{:?} on {} (vlan {})", np.backend, p.endpoint, p.vlan),
+        None => format!("{:?} with no gateway port", np.backend),
+    }
+}
+
 /// A zone backend error as a job failure, keeping the reason an agent can act on.
 fn zone_failure(e: zones::backend::ZoneBackendError) -> crate::jobs::JobFailure {
     let reason = match &e {
@@ -1827,7 +1835,7 @@ impl ZoneSvc {
                             crate::events::EventKind::ZoneDown
                         },
                         &np.node_id,
-                        &format!("{:?} on {} (vlan {})", np.backend, np.endpoint, np.vlan),
+                        &node_event(np),
                     );
                 }
                 // Verify observed state matches the verb before claiming success.
@@ -2080,7 +2088,7 @@ impl ComputeSvc {
                             crate::events::EventKind::ComputeDown
                         },
                         &np.node_id,
-                        &format!("{:?} on {} (vlan {})", np.backend, np.endpoint, np.vlan),
+                        &node_event(np),
                     );
                 }
                 let sh = shell.clone();

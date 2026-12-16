@@ -71,12 +71,13 @@ pub fn load(np: &NodePlan) -> Result<(PathBuf, Adapter), ZoneBackendError> {
             format!("{} is not a valid adapter: {e}", path.display()),
         )
     })?;
-    if adapter.interface != np.endpoint {
+    if adapter.interface != np.port().endpoint {
         return Err(err(
             np,
             format!(
                 "the adapter's interface `{}` is not the one the link endpoint adopts (`{}`)",
-                adapter.interface, np.endpoint
+                adapter.interface,
+                np.port().endpoint
             ),
         ));
     }
@@ -107,8 +108,8 @@ fn run(
         .current_dir(dir)
         .env("VX_NODE", &np.node_id)
         .env("VX_SLOT", np.instance.to_string())
-        .env("VX_IP", np.ip_cidr.as_deref().unwrap_or(""))
-        .env("VX_INTERFACE", &np.endpoint)
+        .env("VX_IP", np.ip_cidr().unwrap_or(""))
+        .env("VX_INTERFACE", &np.port().endpoint)
         .env("VX_RUNTIME_DIR", runtime_dir)
         .stdout(out.try_clone().map_err(|e| err(np, e.to_string()))?)
         .stderr(out)
@@ -228,13 +229,16 @@ mod tests {
             node_id: format!("ivi-test-{}", std::process::id()),
             role: crate::model::DeviceRole::Ecu,
             backend: crate::model::Backend::Attach,
-            endpoint: "tap-ivi".into(),
-            peer: "tap-ivi".into(),
-            kind: crate::gateway::plan::EndpointKind::Adopted,
-            vlan: 101,
-            slice: Some("ivi".into()),
-            ip_cidr: Some("192.168.98.3/24".into()),
-            extra_cidrs: Vec::new(),
+            ethernet: Some(crate::zones::plan::EthernetPort {
+                endpoint: "tap-ivi".into(),
+                peer: "tap-ivi".into(),
+                kind: crate::gateway::plan::EndpointKind::Adopted,
+                vlan: 101,
+                slice: Some("ivi".into()),
+                ip_cidr: Some("192.168.98.3/24".into()),
+                extra_cidrs: Vec::new(),
+            }),
+            can: Vec::new(),
             bundle: Some(dir.to_path_buf()),
             module: None,
             remote_bundle: None,
@@ -294,7 +298,7 @@ mod tests {
         let rt = tempfile::tempdir().unwrap();
         adapter(dir.path());
         let mut np = node(dir.path());
-        np.endpoint = "other0".into();
+        np.ethernet.as_mut().unwrap().endpoint = "other0".into();
         let e = AttachBackend
             .up(&sh(), &np, rt.path())
             .unwrap_err()

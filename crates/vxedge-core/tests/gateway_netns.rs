@@ -410,8 +410,7 @@ fn zone_traffic_reaches_the_access_port_not_loopback() {
     // ("Network is unreachable") rather than exercise the shortcut this test checks for —
     // same-subnet placement is precisely what let the real bug happen.
     let node_cidr = container
-        .ip_cidr
-        .as_deref()
+        .ip_cidr()
         .expect("the device has a declared ip_cidr");
     let (far_side_addr, prefix_len) = sibling_address(node_cidr);
     let far_side_dev = format!("{}.{}", plan.uplink_peer, slice.vlan);
@@ -602,8 +601,7 @@ fn ingress_filter_drops_spoofed_source_but_allows_declared_one() {
         .find(|s| s.id == endpoint.slice.as_deref().unwrap_or_default())
         .expect("device's slice planned");
     let node_cidr = container
-        .ip_cidr
-        .as_deref()
+        .ip_cidr()
         .expect("the device has a declared ip_cidr");
     let (far_side_addr, prefix_len) = sibling_address(node_cidr);
     let far_side_dev = format!("{}.{}", plan.uplink_peer, slice.vlan);
@@ -1104,8 +1102,7 @@ fn vxlan_tunnel_carries_slice_traffic_between_two_simulated_hosts() {
     // traffic crossing `vwanA`/`vwanB`, so this only succeeds if the tunnel is genuinely
     // carrying the slice's L2 traffic, not merely present as an interface.
     let node_b_addr = node_b
-        .ip_cidr
-        .as_deref()
+        .ip_cidr()
         .and_then(|cidr| cidr.split_once('/'))
         .map(|(ip, _)| ip)
         .expect("node-b has a declared ip_cidr");
@@ -1375,9 +1372,9 @@ fn a_closed_gate_delays_a_slices_frames() {
         let slice = plan
             .slices
             .iter()
-            .find(|s| Some(&s.id) == node.slice.as_ref())
+            .find(|s| Some(&s.id) == node.slice().map(str::to_string).as_ref())
             .expect("the device's slice is planned");
-        let (addr, prefix) = sibling_address(node.ip_cidr.as_deref().expect("declared ip"));
+        let (addr, prefix) = sibling_address(node.ip_cidr().expect("declared ip"));
         let dev = format!("{}.{}", plan.uplink_peer, slice.vlan);
         side.run(
             "ip",

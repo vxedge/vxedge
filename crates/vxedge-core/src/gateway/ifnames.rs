@@ -41,6 +41,8 @@ pub const IFNAME_MAX: usize = 15;
 pub const ACCESS_LEAD: &str = "vz";
 /// Veth peer, the end that moves into the device's namespace. `vp<s>-`.
 const PEER_LEAD: &str = "vp";
+/// One end of a CAN bus's `vxcan` pair while it is on the host. `vc<s>-`.
+pub const CAN_LEAD: &str = "vc";
 /// Ingress-impairment IFB, the device the access port's *inbound* traffic is redirected onto.
 /// `vi<s>-`.
 const IFB_LEAD: &str = "vi";
@@ -178,6 +180,12 @@ pub fn veth_peer(instance: Instance, device: &str, port: Option<&str>) -> String
     format!("{}{}", prefix(PEER_LEAD, instance), stem(device, port))
 }
 
+/// One end of a CAN bus, while it is on the host: it takes its port's own name once it is in the
+/// device's namespace.
+pub fn can_end(instance: Instance, device: &str, port: Option<&str>) -> String {
+    format!("{}{}", prefix(CAN_LEAD, instance), stem(device, port))
+}
+
 /// The IFB device carrying an access port's *ingress* impairment.
 ///
 /// A qdisc only shapes egress, so an access port's own netem impairs bridge→device and nothing
@@ -210,7 +218,16 @@ pub fn ingress_ifb(instance: Instance, access_port: &str) -> String {
 /// The slot an access port name carries: `Some(Some(slot))` for `vz<s>-…`, `Some(None)` for a
 /// `vz` port that carries no slot (a name from before slots), and `None` for any other link.
 pub fn access_port_instance(name: &str) -> Option<Option<Instance>> {
-    let rest = name.strip_prefix(ACCESS_LEAD)?;
+    slot_after(ACCESS_LEAD, name)
+}
+
+/// The slot a CAN end's host name carries, as [`access_port_instance`] reads an access port's.
+pub fn can_end_instance(name: &str) -> Option<Option<Instance>> {
+    slot_after(CAN_LEAD, name)
+}
+
+fn slot_after(lead: &str, name: &str) -> Option<Option<Instance>> {
+    let rest = name.strip_prefix(lead)?;
     let mut chars = rest.chars();
     match (chars.next(), chars.next()) {
         (Some('-'), _) => Some(None),

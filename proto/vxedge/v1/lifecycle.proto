@@ -343,6 +343,9 @@ enum ExperimentStage {
   // `network.time_sync`'s followers, each in its device's container group. The grandmaster is
   // the gateway's, so the gateway stage starts it.
   EXPERIMENT_STAGE_TIME_SYNC = 6;
+  // The gateways of `kind: can` links, each in its device's container group. The buses are the
+  // nodes' own, attached in the zones and compute stages.
+  EXPERIMENT_STAGE_CAN_GATEWAY = 7;
 }
 
 message ExperimentUpRequest {
@@ -478,7 +481,7 @@ message MeasurementStatus {
   string id = 1;
   // The entity its samples name, `measurements/<id>`.
   string entity = 2;
-  // `rtt-probe`.
+  // `rtt-probe` or `can-rtt-probe`.
   string kind = 3;
   MeasurementState state = 4;
   string detail = 5;

@@ -201,7 +201,10 @@ fn a_guest_boots_on_the_gateway_tap_answers_and_survives_its_vmm_dying() {
 
     // Adopting the tap changed nothing about it: still a bridge port, still no address.
     let link = sh
-        .run("ip", &["-j", "-d", "addr", "show", "dev", &node.endpoint])
+        .run(
+            "ip",
+            &["-j", "-d", "addr", "show", "dev", &node.port().endpoint],
+        )
         .unwrap();
     assert!(link.contains(r#""master""#), "tap left the bridge: {link}");
     assert!(

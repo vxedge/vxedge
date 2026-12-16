@@ -52,6 +52,8 @@ tempfile = "3"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 # Reads a scenario's OpenSCENARIO entities and parameter declarations; pure Rust, read-only.
 roxmltree = "0.21"
+# Reads a CAN bus's DBC file (`kind: can`): message ids, lengths and frame formats.
+can-dbc = "10"
 # Archive v2 members are zstd-compressed (decision X-7); the verdict engine reads them.
 zstd = { version = "0.14", default-features = false }
 # Podman's Docker-compatible REST API over the rootless user socket. Unix-socket transport

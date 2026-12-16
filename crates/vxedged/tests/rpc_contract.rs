@@ -2349,13 +2349,14 @@ async fn collect_returns_the_archive_and_its_digest() {
         [
             "vxedged",
             "vxprobe",
+            "vxcangw",
             "vxtraffic",
             "vxota",
             "vxota-probe",
             "vxtelemetry"
         ]
     );
-    let telemetry = &tools[5];
+    let telemetry = &tools[6];
     assert_eq!(
         telemetry["path"],
         bin.canonicalize().unwrap().to_string_lossy().as_ref()

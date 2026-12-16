@@ -119,6 +119,16 @@ pub enum Reflector {
         /// Where the bundle's `meta.json` is, or will be once `up` has fetched it.
         meta: PathBuf,
     },
+    /// An ECU behind a CAN gateway, which answers each request frame itself.
+    CanEcu {
+        node: String,
+        /// The gateway's id, and its address on the slice.
+        gateway: String,
+        addr: String,
+        /// DBC message names. What they are on the wire is in the run's gateway record.
+        request: String,
+        reply: String,
+    },
 }
 
 impl Reflector {
@@ -127,7 +137,7 @@ impl Reflector {
         match self {
             Self::Node(end) => Some(&end.addr),
             Self::FarSide(f) => Some(&f.addr),
-            Self::Guest { addr, .. } => Some(addr),
+            Self::Guest { addr, .. } | Self::CanEcu { addr, .. } => Some(addr),
             Self::Ue(_) => None,
         }
     }
@@ -147,7 +157,8 @@ pub struct Placement {
     pub reflect_port: u16,
     pub metrics_port: u16,
     pub rate_pps: u32,
-    pub payload_bytes: u32,
+    /// `None` for a CAN probe, whose messages have their own length.
+    pub payload_bytes: Option<u32>,
 }
 
 /// Where each measurement runs, in id order. The model is assumed to pass
@@ -166,23 +177,41 @@ pub fn plan(
         .map(|(i, m)| {
             let i = u16::try_from(i).map_err(|_| "too many measurements".to_string())?;
             let what = format!("measurement `{}`", m.id);
-            let (sender, reflector) = if super::is_snssai(model, &m.slice) {
+            let slice = match &m.probe {
+                super::Probe::Udp { slice, .. } => slice,
+                super::Probe::Can { request, reply } => {
+                    let (sender, reflector) =
+                        can_ends(model, gateway, &m.to, (request, reply), &what)?;
+                    return Ok(Placement {
+                        id: m.id.clone(),
+                        instance: gateway.instance,
+                        entity: m.entity(),
+                        sender,
+                        reflector,
+                        reflect_port: crate::can::ACF_UDP_PORT,
+                        metrics_port: METRICS_PORT_BASE + i,
+                        rate_pps: m.rate_pps,
+                        payload_bytes: None,
+                    });
+                }
+            };
+            let (sender, reflector) = if super::is_snssai(model, slice) {
                 (
                     Sender::DataNetwork {
                         node: m.from.clone(),
                     },
-                    Reflector::Ue(Box::new(ue_session(model, &m.slice, &what)?)),
+                    Reflector::Ue(Box::new(ue_session(model, slice, &what)?)),
                 )
             } else {
                 let sender = if m.from == super::HOST {
-                    Sender::Host(far_side_of(model, gateway, &m.to, &m.slice, &what)?)
+                    Sender::Host(far_side_of(model, gateway, &m.to, slice, &what)?)
                 } else {
-                    Sender::Node(end_on(model, nodes, &m.from, &m.slice, &what)?)
+                    Sender::Node(end_on(model, nodes, &m.from, slice, &what)?)
                 };
                 let reflector = if m.to == INTERNET {
-                    Reflector::FarSide(far_side_of(model, gateway, &m.from, &m.slice, &what)?)
+                    Reflector::FarSide(far_side_of(model, gateway, &m.from, slice, &what)?)
                 } else {
-                    reflector_on(model, nodes, &m.to, &m.slice, cache_dir, &what)?
+                    reflector_on(model, nodes, &m.to, slice, cache_dir, &what)?
                 };
                 (sender, reflector)
             };
@@ -195,10 +224,35 @@ pub fn plan(
                 reflect_port: REFLECT_PORT_BASE + i,
                 metrics_port: METRICS_PORT_BASE + i,
                 rate_pps: m.rate_pps,
-                payload_bytes: m.payload_bytes,
+                payload_bytes: m.payload_bytes(),
             })
         })
         .collect()
+}
+
+/// Where a CAN probe runs: on the far side of its gateway's slice, the one peer the gateway sends
+/// to. It reads no DBC, so `stop` and `status` work after the file changed or went.
+fn can_ends(
+    model: &Experiment,
+    gateway: &GatewayPlan,
+    to: &str,
+    (request, reply): (&str, &str),
+    what: &str,
+) -> Result<(Sender, Reflector), String> {
+    let exchange = crate::can::exchanges(model, to, request, reply)
+        .pop()
+        .ok_or_else(|| format!("{what}: no gateway carries `{request}` and `{reply}`"))?;
+    let far = far_side_of(model, gateway, &exchange.on, &exchange.slice, what)?;
+    Ok((
+        Sender::Host(far),
+        Reflector::CanEcu {
+            node: to.to_string(),
+            gateway: exchange.gateway,
+            addr: exchange.address.to_string(),
+            request: request.to_string(),
+            reply: reply.to_string(),
+        },
+    ))
 }
 
 /// The 5G session of the `s-nssai` slice `slice`.
@@ -663,13 +717,125 @@ fn traffic_uses(runtime_dir: &Path, iface: &str) -> bool {
     })
 }
 
+/// The host's binaries a measurement may run.
+#[derive(Debug, Clone)]
+pub struct ProbeBins {
+    pub vxprobe: String,
+    pub vxcangw: String,
+}
+
+/// `vxcangw probe`'s arguments for a CAN measurement. The messages and stream ids come from what
+/// the run's gateway was started with, so the two cannot disagree.
+fn can_probe_args(
+    record: &crate::can::CanPlan,
+    p: &Placement,
+    far: &FarSide,
+    duration_s: u64,
+) -> Result<Vec<String>, String> {
+    let Reflector::CanEcu {
+        gateway,
+        request,
+        reply,
+        ..
+    } = &p.reflector
+    else {
+        return Err("not a CAN measurement".into());
+    };
+    let gw = record
+        .gateways
+        .iter()
+        .find(|g| &g.id == gateway)
+        .ok_or_else(|| format!("gateway `{gateway}` was not started by this run's `up`"))?;
+    let route = |messages: &[crate::can::CanMessage], name: &str| {
+        let found = messages.iter().find(|m| m.name == name);
+        found.map(crate::can::CanMessage::route).ok_or_else(|| {
+            format!("gateway `{gateway}` was started without `{name}`: run `up` again")
+        })
+    };
+    Ok([
+        "probe",
+        "--local",
+        &format!("{}:{}", far.addr, gw.port),
+        "--gateway",
+        &format!("{}:{}", gw.local, gw.port),
+        "--to-bus-stream",
+        &format!("{:#018x}", gw.to_bus_stream),
+        "--from-bus-stream",
+        &format!("{:#018x}", gw.from_bus_stream),
+        "--request",
+        &route(&gw.to_bus, request)?,
+        "--reply",
+        &route(&gw.from_bus, reply)?,
+        "--pps",
+        &p.rate_pps.to_string(),
+        "--duration-s",
+        &duration_s.to_string(),
+        "--wait-s",
+        &REFLECTOR_WAIT.as_secs().to_string(),
+        "--metrics",
+        &format!("127.0.0.1:{}", p.metrics_port),
+    ]
+    .map(str::to_string)
+    .to_vec())
+}
+
+/// Start a CAN measurement: one process on the far side. The ECU answers by itself, and the probe
+/// waits for its first answer before it counts anything.
+async fn start_can(
+    sh: &Shell,
+    runtime_dir: &Path,
+    vxcangw_bin: &str,
+    p: &Placement,
+    far: &FarSide,
+    duration_s: u64,
+) -> Result<String, String> {
+    let record = runtime_dir.join(crate::can::RUN_RECORD);
+    let bytes = std::fs::read(&record)
+        .map_err(|e| format!("no CAN gateway is up ({}: {e}): run `up`", record.display()))?;
+    let plan: crate::can::CanPlan = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("cannot read `{}`: {e}", record.display()))?;
+    let args = can_probe_args(&plan, p, far, duration_s)?;
+    let started = Started {
+        id: p.id.clone(),
+        entity: p.entity.clone(),
+        netns: far.netns.clone(),
+        metrics_port: p.metrics_port,
+        far_side: Some(far.iface.clone()),
+        far_side_netns: Some(far.netns.clone()),
+    };
+    let (sh, far, rt, bin) = (
+        sh.clone(),
+        far.clone(),
+        runtime_dir.to_path_buf(),
+        vxcangw_bin.to_string(),
+    );
+    let summary = summary_file(runtime_dir, &p.id);
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        ensure_far_side(&sh, &far)?;
+        let id = &started.id;
+        // Before the process, so a `stop` after a failed spawn still removes the far side.
+        std::fs::write(
+            file(&rt, id, ".json"),
+            serde_json::to_vec_pretty(&started).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| format!("cannot write its record: {e}"))?;
+        spawn(&rt, id, "send", Some(&far.netns), &bin, args, Some(summary)).map(|_| ())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    Ok(format!(
+        "measurement `{}` started: {} requests/s from `{INTERNET}` to the ECU for {duration_s} s",
+        p.id, p.rate_pps
+    ))
+}
+
 /// Start one measurement for `duration_s`: its reflector, then its sender once the reflector
 /// answers. A measurement whose sender still runs is left as it is.
 pub async fn start(
     sh: &Shell,
     containers: &LazyClient,
     runtime_dir: &Path,
-    vxprobe_bin: &str,
+    bins: &ProbeBins,
     p: &Placement,
     duration_s: u64,
 ) -> Result<String, String> {
@@ -677,6 +843,12 @@ pub async fn start(
         return Ok(format!("measurement `{}` already running", p.id));
     }
     let err = |e: String| format!("measurement `{}`: {e}", p.id);
+    if let (Sender::Host(far), Reflector::CanEcu { .. }) = (&p.sender, &p.reflector) {
+        return start_can(sh, runtime_dir, &bins.vxcangw, p, far, duration_s)
+            .await
+            .map_err(err);
+    }
+    let vxprobe_bin = bins.vxprobe.as_str();
     // The host's own namespace is the empty name: a spawn there enters none.
     let (sender_ns, sender_far_side) = match &p.sender {
         Sender::Node(end) => (netns_of(end, containers).await.map_err(err)?, None),
@@ -726,6 +898,9 @@ pub async fn start(
         Reflector::Guest { node, meta, .. } => {
             port = declared_reflector(meta).map_err(|e| err(format!("`{node}`: {e}")))?;
             None
+        }
+        Reflector::CanEcu { .. } => {
+            return Err(err("a CAN probe sends from the uplink side".into()));
         }
         Reflector::Node(_) if reflecting => None,
         Reflector::FarSide(f) if reflecting => Some((f.iface.clone(), f.netns.clone())),
@@ -790,7 +965,9 @@ pub async fn start(
         "--pps".into(),
         p.rate_pps.to_string(),
         "--payload-bytes".into(),
-        p.payload_bytes.to_string(),
+        p.payload_bytes
+            .unwrap_or(super::MIN_PAYLOAD_BYTES)
+            .to_string(),
         "--duration-s".into(),
         duration_s.to_string(),
         "--metrics".into(),
@@ -1290,5 +1467,75 @@ measurements:
         assert_eq!(collect_metrics(dir.path(), &mut |_, _| {}), "");
         let sh = Shell::default();
         assert_eq!(stop(&sh, dir.path(), "a"), "measurement `a` stopped");
+    }
+
+    /// The probe is started with what the running gateway was started with, read from the run's
+    /// record, so a DBC edited after `up` cannot put the two on different ids.
+    #[test]
+    fn a_can_probe_speaks_to_the_gateway_the_run_started() {
+        let message = |name: &str, id: u32| crate::can::CanMessage {
+            name: name.into(),
+            id,
+            extended: false,
+            format: crate::can::FrameFormat::Fd,
+            length: 64,
+        };
+        let record = crate::can::CanPlan {
+            gateways: vec![crate::can::CanGatewayPlan {
+                id: "gw-fl".into(),
+                bus: "can-fl".into(),
+                device: "zonefl".into(),
+                interface: "can0".into(),
+                slice: "adas".into(),
+                local: Ipv4Addr::new(10, 101, 0, 11),
+                peer: Ipv4Addr::new(10, 101, 0, 1),
+                port: 17220,
+                to_bus_stream: 1,
+                from_bus_stream: 2,
+                to_bus: vec![message("WindowCommand", 0x100)],
+                from_bus: vec![message("WindowStatus", 0x101)],
+                image: "localhost/x:1".into(),
+            }],
+        };
+        let far = FarSide {
+            parent: "vxu0p".into(),
+            vlan: 101,
+            iface: "vxu0p.101".into(),
+            cidr: "10.101.0.1/24".into(),
+            addr: "10.101.0.1".into(),
+            netns: "vxh0".into(),
+        };
+        let mut p = Placement {
+            id: "door-path".into(),
+            instance: crate::instance::Instance::FIRST,
+            entity: "measurements/door-path".into(),
+            sender: Sender::Host(far.clone()),
+            reflector: Reflector::CanEcu {
+                node: "doorfl".into(),
+                gateway: "gw-fl".into(),
+                addr: "10.101.0.11".into(),
+                request: "WindowCommand".into(),
+                reply: "WindowStatus".into(),
+            },
+            reflect_port: 17220,
+            metrics_port: 19900,
+            rate_pps: 200,
+            payload_bytes: None,
+        };
+        assert_eq!(
+            can_probe_args(&record, &p, &far, 5).unwrap().join(" "),
+            "probe --local 10.101.0.1:17220 --gateway 10.101.0.11:17220 \
+             --to-bus-stream 0x0000000000000001 --from-bus-stream 0x0000000000000002 \
+             --request WindowCommand=0x100:std:fd:64 --reply WindowStatus=0x101:std:fd:64 \
+             --pps 200 --duration-s 5 --wait-s 90 --metrics 127.0.0.1:19900"
+        );
+        let Reflector::CanEcu { reply, .. } = &mut p.reflector else {
+            unreachable!()
+        };
+        *reply = "Other".into();
+        let err = can_probe_args(&record, &p, &far, 5).unwrap_err();
+        assert!(err.contains("run `up` again"), "{err}");
+        let err = can_probe_args(&Default::default(), &p, &far, 5).unwrap_err();
+        assert!(err.contains("gw-fl"), "{err}");
     }
 }

@@ -382,6 +382,23 @@ pub(crate) async fn preflight(
                 .unwrap_or(false);
         pf.check("time sync", gptp_problem(model, grandmaster));
     }
+    // And only for a workspace with a CAN bus.
+    if vxedge_core::can::is_declared(model) {
+        let (m, d, instance) = (model.clone(), dir.map(Path::to_path_buf), scope.instance);
+        let (lacks, routes) = tokio::task::spawn_blocking(move || {
+            (
+                vxedge_core::package::kernel_lacks_can(),
+                crate::experiment::can_plan(&m, d.as_deref(), instance).err(),
+            )
+        })
+        .await
+        .unwrap_or_else(|e| (Vec::new(), Some(format!("the check panicked: {e}"))));
+        pf.check("CAN bus", can_problem(model, &lacks));
+        pf.check(
+            "CAN routes",
+            routes.map(|detail| (R::WorkspaceInvalid, model.id.clone(), detail)),
+        );
+    }
     let missing = missing_simulators(dir);
     pf.check(
         "simulators",
@@ -718,6 +735,29 @@ fn taprio_problem(model: &Experiment, has_taprio: bool) -> Option<(R, String, St
     })
 }
 
+/// A CAN bus is a `vxcan` pair, and its sockets come from `can_raw`, so a host whose kernel lacks
+/// either is refused before anything is provisioned. `lacks` names the missing modules.
+fn can_problem(model: &Experiment, lacks: &[&str]) -> Option<(R, String, String)> {
+    (!lacks.is_empty()).then(|| {
+        (
+            R::HostRequirementUnmet,
+            model.id.clone(),
+            format!(
+                "a `kind: can` link needs the kernel's `vxcan` and `can_raw` modules, and this \
+                 host's kernel has no {}: not loaded, built in or installed for it. Install the \
+                 package that holds this kernel's extra modules, then check with `modprobe {}`. \
+                 HostService.Capabilities reports `can`. Nothing was provisioned.",
+                lacks
+                    .iter()
+                    .map(|m| format!("`{m}`"))
+                    .collect::<Vec<_>>()
+                    .join(" or "),
+                lacks[0]
+            ),
+        )
+    })
+}
+
 /// An `attach` device runs on its platform's own stack, whose processes vxedge does not start, so
 /// it has nothing to apply `realtime.pinned_cpus` to. The pins are refused rather than dropped.
 fn attach_pinning_problem(nodes: &[NodePlan]) -> Option<(R, String, String)> {
@@ -780,7 +820,7 @@ pub(crate) fn local_images(model: &Experiment, nodes: &[NodePlan]) -> BTreeSet<S
 
 fn all_images(model: &Experiment, nodes: &[NodePlan]) -> BTreeSet<String> {
     let payloads = nodes.iter().filter_map(|n| n.image.clone());
-    let placed = model.placements().map(|p| p.image.url.clone());
+    let placed = model.member_images().map(str::to_string);
     let gptp = vxedge_core::gptp::gptp_images(model)
         .into_iter()
         .map(str::to_string);
@@ -1093,7 +1133,31 @@ impl HostService for PlanSvc {
                     .await
                     .unwrap_or(false)
             },
+            can: tokio::task::spawn_blocking(|| {
+                vxedge_core::package::kernel_lacks_can().is_empty()
+            })
+            .await
+            .unwrap_or(false),
         }))
+    }
+}
+
+#[cfg(test)]
+mod can_tests {
+    use super::*;
+
+    /// A kernel without a module refuses a CAN bus by the module's name; one with both does not.
+    #[test]
+    fn a_host_without_a_can_module_is_refused_by_name() {
+        let model = vxedge_core::model::load_yaml(
+            "kind: experiment\nid: e1\nvehicles: [v1]\n---\nkind: vehicle\nid: v1\n",
+        )
+        .unwrap();
+        let (reason, subject, detail) = can_problem(&model, &["vxcan"]).unwrap();
+        assert_eq!(reason, R::HostRequirementUnmet);
+        assert_eq!(subject, "e1");
+        assert!(detail.contains("has no `vxcan`") && detail.contains("modprobe vxcan"));
+        assert!(can_problem(&model, &[]).is_none());
     }
 }
 
@@ -1108,13 +1172,16 @@ mod pinning_tests {
             node_id: "n1".into(),
             role: vxedge_core::model::DeviceRole::Ecu,
             backend: Backend::Container,
-            endpoint: "vz-n1".into(),
-            peer: "vzp-n1".into(),
-            kind: vxedge_core::gateway::plan::EndpointKind::Veth,
-            vlan: 100,
-            slice: Some("adas".into()),
-            ip_cidr: Some("10.100.0.9/24".into()),
-            extra_cidrs: Vec::new(),
+            ethernet: Some(vxedge_core::zones::plan::EthernetPort {
+                endpoint: "vz-n1".into(),
+                peer: "vzp-n1".into(),
+                kind: vxedge_core::gateway::plan::EndpointKind::Veth,
+                vlan: 100,
+                slice: Some("adas".into()),
+                ip_cidr: Some("10.100.0.9/24".into()),
+                extra_cidrs: Vec::new(),
+            }),
+            can: Vec::new(),
             bundle: None,
             remote_bundle: None,
             image: image.map(String::from),

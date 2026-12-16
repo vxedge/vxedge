@@ -321,29 +321,50 @@ pub fn kernel_is_preempt_rt(realtime: Option<&str>, version: &str) -> bool {
 }
 
 /// Whether the running kernel can run `taprio`, the qdisc that renders `network.shaping`'s gate
-/// schedule: its module is loaded, built in, or installed for this kernel, where `tc` loads it on
-/// first use. Read from files any user may read, so an unprivileged daemon answers it too.
+/// schedule.
 pub fn kernel_has_taprio() -> bool {
-    let release = RunningKernel::probe().release;
-    let modules = Path::new("/lib/modules").join(&release);
-    let read = |name: &str| std::fs::read_to_string(modules.join(name)).ok();
-    taprio_available(
-        Path::new("/sys/module/sch_taprio").exists(),
-        read("modules.builtin").as_deref(),
-        read("modules.dep").as_deref(),
-    )
+    kernel_lacks(&["sch_taprio"]).is_empty()
 }
 
-/// [`kernel_has_taprio`]'s decision, from what the kernel exposes: `loaded` is
-/// `/sys/module/sch_taprio`, and the two lists are the kernel's `modules.builtin` and
-/// `modules.dep`, whose lines name a module by its path (`kernel/net/sched/sch_taprio.ko.zst:`).
-/// Pure.
-pub fn taprio_available(loaded: bool, builtin: Option<&str>, dep: Option<&str>) -> bool {
+/// The modules a CAN bus needs (`kind: can`) that the running kernel does not have: `vxcan` for
+/// the bus, `can_raw` for the sockets on it. Empty when a bus can run.
+pub fn kernel_lacks_can() -> Vec<&'static str> {
+    kernel_lacks(&["vxcan", "can_raw"])
+}
+
+/// Those of `modules` that are neither loaded, built in, nor installed for this kernel. An
+/// installed one counts as there because the kernel loads it on first use. Read from files any
+/// user may read, so an unprivileged daemon answers it too.
+fn kernel_lacks(modules: &[&'static str]) -> Vec<&'static str> {
+    let installed = Path::new("/lib/modules").join(RunningKernel::probe().release);
+    let read = |name: &str| std::fs::read_to_string(installed.join(name)).ok();
+    let (builtin, dep) = (read("modules.builtin"), read("modules.dep"));
+    modules
+        .iter()
+        .copied()
+        .filter(|module| {
+            let loaded = Path::new("/sys/module").join(module).exists();
+            !module_available(module, loaded, builtin.as_deref(), dep.as_deref())
+        })
+        .collect()
+}
+
+/// Whether the kernel has `module`, from what it exposes: `loaded` is `/sys/module/<module>`, and
+/// the two lists are the kernel's `modules.builtin` and `modules.dep`, whose lines name a module
+/// by its path (`kernel/net/sched/sch_taprio.ko.zst:`). Those paths may spell `_` as `-`. Pure.
+pub fn module_available(
+    module: &str,
+    loaded: bool,
+    builtin: Option<&str>,
+    dep: Option<&str>,
+) -> bool {
     let lists = |list: Option<&str>| {
         list.unwrap_or_default().lines().any(|l| {
             let path = l.split(':').next().unwrap_or_default().trim();
             let file = path.rsplit('/').next().unwrap_or_default();
-            file == "sch_taprio.ko" || file.starts_with("sch_taprio.ko.")
+            file.split_once(".ko").is_some_and(|(name, rest)| {
+                name.replace('-', "_") == module && (rest.is_empty() || rest.starts_with('.'))
+            })
         })
     };
     loaded || lists(builtin) || lists(dep)
@@ -1197,25 +1218,28 @@ mod tests {
     #[test]
     fn taprio_is_found_loaded_built_in_or_installed() {
         let dep = "kernel/net/sched/sch_htb.ko.zst:\nkernel/net/sched/sch_taprio.ko.zst:\n";
-        assert!(taprio_available(false, None, Some(dep)));
-        assert!(taprio_available(
+        assert!(module_available("sch_taprio", false, None, Some(dep)));
+        assert!(module_available(
+            "sch_taprio",
             false,
             Some("kernel/net/sched/sch_taprio.ko\n"),
             None
         ));
-        assert!(taprio_available(true, None, None));
-        assert!(taprio_available(
+        assert!(module_available("sch_taprio", true, None, None));
+        assert!(module_available(
+            "sch_taprio",
             false,
             None,
             Some("kernel/net/sched/sch_taprio.ko: kernel/net/sched/sch_mqprio_lib.ko\n")
         ));
         // A neighbour's name is not taprio's.
-        assert!(!taprio_available(
+        assert!(!module_available(
+            "sch_taprio",
             false,
             Some("kernel/net/sched/sch_mqprio.ko\n"),
             Some("kernel/net/sched/sch_htb.ko.zst:\nkernel/net/sched/sch_taprio_x.ko:\n")
         ));
-        assert!(!taprio_available(false, None, None));
+        assert!(!module_available("sch_taprio", false, None, None));
     }
 
     #[test]

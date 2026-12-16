@@ -193,8 +193,9 @@ fn an_unprivileged_vmm_carries_traffic_on_a_tap_its_user_owns() {
     assert_eq!(vmm_uid, uid, "the VMM runs as this user");
     let socket = runtime.join(format!("{}.ch.sock", node.runtime_name()));
     assert_eq!(std::fs::metadata(&socket).unwrap().uid(), uid);
-    let tap_owner = std::fs::read_to_string(format!("/sys/class/net/{}/owner", node.endpoint))
-        .expect("the endpoint is a tap");
+    let tap_owner =
+        std::fs::read_to_string(format!("/sys/class/net/{}/owner", node.port().endpoint))
+            .expect("the endpoint is a tap");
     assert_eq!(tap_owner.trim(), uid.to_string(), "the tap is this user's");
 
     let serial = runtime.join(format!("{}.serial.log", node.runtime_name()));
