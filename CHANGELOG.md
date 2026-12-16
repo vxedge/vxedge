@@ -6,32 +6,40 @@ All notable changes to this repo are documented here. Format follows
 
 ## [Unreleased]
 
+## [0.36.0] - 2026-12-16
+
+CAN FD zone buses (in build): a `kind: can` link between two container devices, a vehicle's `gateways` that route
+DBC messages between a bus and a VLAN slice through `vxcangw` (vxagents 0.3.0), and the `can-rtt-probe`
+measurement. Additive: new manifest fields, a new stage, event, resource kind and host capability; existing
+manifests plan as before. Wasmtime 50.0.4 and `serde_json` 1.0.157 for security advisories.
+
 ### Added
 
 - CAN FD zone buses (`kind: can`, ARCHITECTURE.md §6.0.1, in build): a link joins two container devices with a `vxcan`
   pair, and an entry of the vehicle's new `gateways` block routes the DBC messages it lists to a VLAN slice, as IEEE
-  1722 ACF-CAN in UDP. A device with a bus and no slice link now starts, with no Ethernet port. The DBC must be inside the package, and
-  `pkg vendor` copies it.
+  1722 ACF-CAN in UDP. A device with a bus and no slice link now starts, with no Ethernet port. The DBC must be
+  inside the package, and `pkg vendor` copies it (#238).
 - The `can-rtt-probe` measurement (§6.0.3) sends a CAN request from the uplink side through a gateway and times the
   ECU's reply. It is a message-path test: the ECU must run a program that copies the payload back. It runs the
-  host's `vxcangw`, found on `PATH` or named with `--vxcangw-bin`, which a run's `tools.json` now lists.
+  host's `vxcangw`, found on `PATH` or named with `--vxcangw-bin`, which a run's `tools.json` now lists (#238).
 - `up` and `down` have a `can-gateway` stage (`EXPERIMENT_STAGE_CAN_GATEWAY`), with `can-gateway.up` and
   `can-gateway.down` events and a `RESOURCE_KIND_CAN_GATEWAY` status component. `HostCapabilities.can` says whether
   the kernel has `vxcan` and `can_raw`; `Plan` and `up` refuse a bus without them
-  (`ERROR_REASON_HOST_REQUIREMENT_UNMET`).
+  (`ERROR_REASON_HOST_REQUIREMENT_UNMET`) (#238).
 
 ### Changed
 
-- `NodePlan` keeps a node's Ethernet port in one optional field, `ethernet`. No plan changes for an existing manifest.
+- `NodePlan` keeps a node's Ethernet port in one optional field, `ethernet`. No plan changes for an existing
+  manifest (#238).
 - The Cloud Hypervisor backend was tested with v55.0 using the existing client, including root and
-  unprivileged guest networking tests. v55.0 requires Linux kernel 6.8 or newer.
+  unprivileged guest networking tests. v55.0 requires Linux kernel 6.8 or newer (#231).
 
 ### Security
 
 - `vxcapsule` pins Wasmtime 50.0.4 (from 50.0.3), which fixes RUSTSEC-2026-0633 to -0644 and -0646 to -0648.
   RUSTSEC-2026-0645 affects only Wasmtime 51.
 - `serde_json` 1.0.157, for RUSTSEC-2026-0649, -0650 and -0659.
-- `serde` 1.0.230 and `pin-project-lite` 0.2.19 replace releases that were yanked from crates.io.
+- `serde` 1.0.230 and `pin-project-lite` 0.2.19 replace releases that were yanked from crates.io (#236).
 
 ## [0.35.1] - 2026-12-01
 
