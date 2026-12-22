@@ -6,6 +6,11 @@ All notable changes to this repo are documented here. Format follows
 
 ## [Unreleased]
 
+### Security
+
+- Update Wasmtime and wasmtime-wasi to 50.0.5 for RUSTSEC-2026-0691,
+  RUSTSEC-2026-0692 and RUSTSEC-2026-0693.
+
 ## [0.36.0] - 2026-12-16
 
 CAN FD zone buses (in build): a `kind: can` link between two container devices, a vehicle's `gateways` that route
