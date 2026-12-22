@@ -635,11 +635,17 @@ pub(crate) async fn restore_active(
     let Some(record) = read_active_record(&scope.dir) else {
         return Ok(());
     };
-    let sh = shell.clone();
-    let bridge = record.bridge.clone();
-    let present = tokio::task::spawn_blocking(move || sh.link_exists(&bridge))
-        .await
-        .unwrap_or(false);
+    // Host run discovery already checks sysfs without sudo. Use the same
+    // observation on restart. A named network namespace needs its own view.
+    let present = if shell.netns.is_none() {
+        crate::scope::link_up(&record.bridge)
+    } else {
+        let sh = shell.clone();
+        let bridge = record.bridge.clone();
+        tokio::task::spawn_blocking(move || sh.link_exists(&bridge))
+            .await
+            .unwrap_or(false)
+    };
     if !present {
         return Ok(());
     }

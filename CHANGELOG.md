@@ -6,6 +6,11 @@ All notable changes to this repo are documented here. Format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Restore recorded host runs without requiring sudo to check whether
+  their bridge exists. Named namespaces keep their own link lookup.
+
 ### Security
 
 - Update Wasmtime and wasmtime-wasi to 50.0.5 for RUSTSEC-2026-0691,
