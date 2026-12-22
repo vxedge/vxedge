@@ -24,9 +24,26 @@ use crate::execution::{self, Profile};
 use crate::jobs::{JobFailure, JobOpts, now_ms};
 
 pub struct CampaignSvc {
+    pub planner: Arc<crate::plan::PlanSvc>,
     pub steps: Steps,
     pub audit: Arc<Audit>,
     pub runtime_dir: PathBuf,
+}
+
+pub(crate) fn needs_inventory(
+    model: &vxedge_core::model::Experiment,
+    ws: &vxedge_core::Workspace,
+) -> bool {
+    model
+        .slices
+        .iter()
+        .any(|s| s.mode == vxedge_core::model::SliceMode::SNssai)
+        || model.checks.is_some()
+        || ws.package.as_ref().is_some_and(|p| {
+            p.host_requires()
+                .backends
+                .contains(&vxedge_core::model::Backend::Container)
+        })
 }
 
 /// The experiment's host telemetry service: its key in `services` and its ingest folder. A
@@ -333,13 +350,7 @@ impl CampaignService for CampaignSvc {
             if !groups.is_empty() {
                 groups.extend([cfg.pod_name, cfg.ran_pod_name]);
             }
-            let needs_inventory = !groups.is_empty()
-                || model.checks.is_some()
-                || ws.package.as_ref().is_some_and(|p| {
-                    p.host_requires()
-                        .backends
-                        .contains(&vxedge_core::model::Backend::Container)
-                });
+            let needs_inventory = needs_inventory(&model, &ws);
             Ok((
                 run::Campaign {
                     groups,
@@ -729,6 +740,19 @@ impl CampaignService for CampaignSvc {
         let stream = async_stream_watch(runtime_dir, id, first);
         Ok(Response::new(Box::pin(stream)))
     }
+    async fn experiment_readiness(
+        &self,
+        request: Request<vxedge_api::v1::ExperimentReadinessRequest>,
+    ) -> Result<Response<vxedge_api::v1::ExperimentReadinessResponse>, Status> {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            crate::readiness::check(self, request.into_inner()),
+        )
+        .await
+        .map_err(|_| Status::deadline_exceeded("experiment preflight timed out"))?
+        .map(Response::new)
+    }
+
     async fn plan(
         &self,
         req: Request<CampaignPlanRequest>,

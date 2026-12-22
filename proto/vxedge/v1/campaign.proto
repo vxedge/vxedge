@@ -152,7 +152,34 @@ message CampaignWatchRequest {
   string campaign_id = 1;
 }
 
+message ExperimentReadinessRequest {
+  // Package directory on the daemon or cached package. Inline input is refused.
+  ManifestRef manifest = 1;
+  string package_digest = 2;
+  // Campaign workload profile. Empty selects the declared defaults.
+  string profile = 3;
+}
+
+message ExperimentReadinessResponse {
+  string package_digest = 1;
+  string profile = 2;
+  string execution_profile = 3;
+  int64 observed_unix_ms = 4;
+  // A point-in-time preflight only. Start rechecks the environment.
+  bool ready = 5;
+  uint32 trial_count = 6;
+  repeated HostCheck host_checks = 7;
+  repeated PlanProblem problems = 8;
+  // Present only for a successful guarded partition observation.
+  string cpus = 9;
+  string partition = 10;
+  string cpu_pressure = 11;
+  optional uint64 inventory_ms = 12;
+}
+
 service CampaignService {
+  // Check a locked package without reserving resources or starting a job.
+  rpc ExperimentReadiness(ExperimentReadinessRequest) returns (ExperimentReadinessResponse);
   // The trials a campaign would run, with each point's document checked. Touches nothing.
   rpc Plan(CampaignPlanRequest) returns (CampaignPlan);
   // Run the campaign's trials serially (`campaign.run`): each trial is provisioned, warmed up,

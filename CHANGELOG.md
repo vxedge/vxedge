@@ -8,6 +8,9 @@ All notable changes to this repo are documented here. Format follows
 
 ### Added
 
+- Check a pinned experiment with CampaignService.ExperimentReadiness and
+  `campaign readiness`. Report host checks without starting a job.
+
 - Add opt-in controlled and scientific campaign execution. Check a dedicated
   CPU partition, capture CPU pressure and bound the container inventory
   probe. Stop on the first failed trial under these profiles. Development

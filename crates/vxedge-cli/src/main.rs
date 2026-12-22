@@ -707,6 +707,13 @@ enum ManifestLifecycleCmd {
 
 #[derive(Subcommand, Debug)]
 enum CampaignCmd {
+    /// Check this locked package against daemon policy without starting a job.
+    Readiness {
+        #[arg(long)]
+        digest: String,
+        #[arg(long, default_value = "")]
+        profile: String,
+    },
     /// The trials the campaign would run, checked. Touches nothing.
     Plan {
         #[arg(long, default_value = "")]
@@ -2379,6 +2386,36 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 )))
             };
             match cmd {
+                CampaignCmd::Readiness { digest, profile } => {
+                    let snapshot = campaigns
+                        .experiment_readiness(vxedge_api::v1::ExperimentReadinessRequest {
+                            manifest: here_ref()?,
+                            package_digest: digest.clone(),
+                            profile: profile.clone(),
+                        })
+                        .await?
+                        .into_inner();
+                    if cli.json {
+                        println!("{}", serde_json::to_string(&snapshot)?);
+                    } else {
+                        println!(
+                            "{} · {} · {} trials",
+                            if snapshot.ready {
+                                "preflight passed"
+                            } else {
+                                "blocked"
+                            },
+                            snapshot.execution_profile,
+                            snapshot.trial_count
+                        );
+                        for p in &snapshot.problems {
+                            println!("{}: {}", p.subject, p.detail);
+                        }
+                        for c in snapshot.host_checks.iter().filter(|c| !c.passed) {
+                            println!("{}: {}", c.name, c.detail);
+                        }
+                    }
+                }
                 CampaignCmd::Plan { profile } => {
                     let plan = campaigns
                         .plan(CampaignPlanRequest {
