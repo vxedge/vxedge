@@ -13,7 +13,7 @@ name = "vxedge"
 path = "src/main.rs"
 
 [dependencies]
-vxedge-api = { workspace = true }
+vxedge-api = { workspace = true, features = ["serde"] }
 vxedge-core = { workspace = true }
 tonic = { workspace = true }
 tonic-types = { workspace = true }

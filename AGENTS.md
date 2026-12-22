@@ -80,3 +80,6 @@ contract, shared with `vxparts` — zone-class guest images).
 
 Work items are tracked on the maintainers' internal board. The public record of changes is
 `CHANGELOG.md`.
+
+Keep CampaignService.ExperimentReadiness read-only and bound to the expected
+package digest. A snapshot cannot replace admission at campaign start.

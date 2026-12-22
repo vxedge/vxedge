@@ -16,6 +16,7 @@ mod jobs;
 mod measure;
 mod package;
 mod plan;
+mod readiness;
 mod records;
 mod results;
 mod runs;
@@ -350,19 +351,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         vxtelemetry_bin: args.vxtelemetry_bin.clone(),
         tools,
     });
+    let planner = Arc::new(plan::PlanSvc {
+        gateway: plan_gateway,
+        runtime_dir: args.runtime_dir.clone(),
+        cache_dir: cache_dir.clone(),
+    });
     Server::builder()
         .add_service(GatewayServiceServer::from_arc(gateway))
         .add_service(RunServiceServer::new(runs))
-        .add_service(WorkspaceServiceServer::new(plan::PlanSvc {
-            gateway: plan_gateway.clone(),
-            runtime_dir: args.runtime_dir.clone(),
-            cache_dir: cache_dir.clone(),
-        }))
-        .add_service(HostServiceServer::new(plan::PlanSvc {
-            gateway: plan_gateway,
-            runtime_dir: args.runtime_dir.clone(),
-            cache_dir: cache_dir.clone(),
-        }))
+        .add_service(WorkspaceServiceServer::from_arc(planner.clone()))
+        .add_service(HostServiceServer::from_arc(planner.clone()))
         .add_service(ZoneServiceServer::from_arc(zones))
         .add_service(ComputeServiceServer::from_arc(compute))
         .add_service(SvcServiceServer::from_arc(svcs.clone()))
@@ -370,6 +368,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .add_service(ExperimentServiceServer::from_arc(experiments.clone()))
         .add_service(VehicleServiceServer::from_arc(vehicles))
         .add_service(CampaignServiceServer::new(campaign::CampaignSvc {
+            planner,
             steps: campaign_run::Steps {
                 engine: engine.clone(),
                 experiments: experiments.clone(),

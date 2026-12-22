@@ -4664,3 +4664,110 @@ async fn guarded_campaign_stops_after_one_failure_and_refuses_unlocked_science()
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn experiment_readiness_binds_the_package_without_starting_a_campaign() {
+    use vxedge_api::v1::{
+        CampaignListRequest, ExperimentReadinessRequest,
+        campaign_service_client::CampaignServiceClient,
+    };
+    let daemon = Daemon::start();
+    let mut api = CampaignServiceClient::new(daemon.channel().await);
+    let dir = scaffolded_package();
+    let digest = vxedge_core::pkg::package_digest(&dir).unwrap();
+    let req = ExperimentReadinessRequest {
+        manifest: path_ref(&dir),
+        package_digest: digest.clone(),
+        profile: String::new(),
+    };
+    let snapshot = api
+        .experiment_readiness(req.clone())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(snapshot.package_digest, digest);
+    assert_eq!(snapshot.execution_profile, "development");
+    assert!(snapshot.observed_unix_ms > 0);
+    assert!(!snapshot.host_checks.is_empty());
+    assert_eq!(
+        snapshot.ready,
+        snapshot.trial_count > 0
+            && snapshot.problems.is_empty()
+            && snapshot.host_checks.iter().all(|c| c.passed)
+    );
+    let invalid = api
+        .experiment_readiness(ExperimentReadinessRequest {
+            profile: "missing-profile".into(),
+            ..req.clone()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!invalid.ready);
+    assert!(
+        invalid
+            .problems
+            .iter()
+            .any(|p| p.reason == ErrorReason::ParameterInvalid as i32)
+    );
+    assert_eq!(vxedge_core::pkg::package_digest(&dir).unwrap(), digest);
+    let mismatch = api
+        .experiment_readiness(ExperimentReadinessRequest {
+            package_digest: "sha256:stale".into(),
+            ..req
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(mismatch.code(), tonic::Code::FailedPrecondition);
+    assert!(
+        api.list(CampaignListRequest {})
+            .await
+            .unwrap()
+            .into_inner()
+            .campaigns
+            .is_empty()
+    );
+    let results = std::fs::read_dir(dir.join("results"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect::<Vec<_>>();
+    assert_eq!(results, [".gitkeep"]);
+}
+
+#[tokio::test]
+async fn experiment_readiness_reports_the_daemon_policy_and_refuses_invalid_input() {
+    use vxedge_api::v1::{
+        ExperimentReadinessRequest, campaign_service_client::CampaignServiceClient,
+    };
+    let daemon = Daemon::start_env(
+        |_| {},
+        &[("VXEDGE_EXECUTION_PROFILE", Path::new("scientific"))],
+    );
+    let mut api = CampaignServiceClient::new(daemon.channel().await);
+    let err = api
+        .experiment_readiness(ExperimentReadinessRequest::default())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    let dir = scaffolded_package();
+    let response = api
+        .experiment_readiness(ExperimentReadinessRequest {
+            manifest: path_ref(&dir),
+            package_digest: vxedge_core::pkg::package_digest(&dir).unwrap(),
+            profile: String::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(response.execution_profile, "scientific");
+    let cpu = response
+        .host_checks
+        .iter()
+        .find(|c| c.name == "CPU partition")
+        .unwrap();
+    if cpu.passed {
+        assert_eq!(response.partition, "isolated");
+    } else {
+        assert!(!response.ready);
+    }
+}
