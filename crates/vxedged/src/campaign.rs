@@ -20,6 +20,7 @@ use vxedge_core::campaign;
 use crate::audit::Audit;
 use crate::campaign_run::{self as run, CampaignRecord, Steps, TrialRecord};
 use crate::errors::{self, R};
+use crate::execution::{self, Profile};
 use crate::jobs::{JobFailure, JobOpts, now_ms};
 
 pub struct CampaignSvc {
@@ -269,6 +270,8 @@ impl CampaignService for CampaignSvc {
             )
         })?;
         let profile = (!req.profile.is_empty()).then(|| req.profile.clone());
+        let execution =
+            Profile::configured().map_err(|e| errors::precondition(R::ParameterInvalid, e))?;
         let id = campaign_id(&req.request_id, &root);
         // The slot every trial runs in: the one asked for, or the one this campaign already holds
         // (a retry after a restart), or the lowest free one. Never the workspace's own live run's,
@@ -320,8 +323,28 @@ impl CampaignService for CampaignSvc {
                 Some(_) => vxedge_core::pkg::package_digest(&r).unwrap_or_default(),
                 None => String::new(),
             };
+            let cfg = vxedge_core::fiveg::FiveGLifecycleConfig::for_instance(instance);
+            let mut groups: Vec<_> = model
+                .slices
+                .iter()
+                .filter(|s| s.mode == vxedge_core::model::SliceMode::SNssai)
+                .map(|s| vxedge_core::fiveg::ue_pod_name(&cfg.ran_pod_name, &s.id))
+                .collect();
+            if !groups.is_empty() {
+                groups.extend([cfg.pod_name, cfg.ran_pod_name]);
+            }
+            let needs_inventory = !groups.is_empty()
+                || model.checks.is_some()
+                || ws.package.as_ref().is_some_and(|p| {
+                    p.host_requires()
+                        .backends
+                        .contains(&vxedge_core::model::Backend::Container)
+                });
             Ok((
                 run::Campaign {
+                    groups,
+                    needs_inventory,
+                    partition: None,
                     root: r.clone(),
                     text,
                     doc,
@@ -344,21 +367,24 @@ impl CampaignService for CampaignSvc {
         .map_err(|e| Status::internal(format!("campaign task panicked: {e}")))??;
         let (mut campaign, experiment_id, package_digest) = prepared;
         campaign.unlocked = req.unlocked;
+        execution
+            .validate(req.unlocked, &package_digest)
+            .map_err(|e| errors::precondition(R::ParameterInvalid, e))?;
 
         // A retry names the campaign it retries, with the same profile, or it is refused: a
         // resumed campaign is never merged with another (ARCHITECTURE.md §6.0.3).
         if let Some(previous) =
             run::read(&self.runtime_dir, &id).filter(|_| !req.request_id.is_empty())
-            && previous.profile != profile.clone().unwrap_or_default()
+            && (previous.profile != profile.clone().unwrap_or_default()
+                || previous.execution_profile != execution
+                || previous.package_digest != package_digest
+                || previous.unlocked != req.unlocked)
         {
             return Err(errors::precondition(
                 R::ParameterInvalid,
                 format!(
-                    "request_id `{}` started campaign `{id}` with profile `{}`, not `{}`; a retry \
-                     uses the same profile, and another campaign another request_id",
-                    req.request_id,
-                    previous.profile,
-                    profile.clone().unwrap_or_default()
+                    "request_id `{}` identifies campaign `{id}`. A retry must use the original profile, execution policy, lock setting and package revision.",
+                    req.request_id
                 ),
             ));
         }
@@ -441,6 +467,7 @@ impl CampaignService for CampaignSvc {
             serde_json::json!({
                 "campaign_id": id, "experiment_id": experiment_id, "profile": profile,
                 "caller": req.caller, "unlocked": req.unlocked, "trials": trials.len(),
+                "execution_profile": execution,
             }),
         );
         let reference_workspace = match crate::results::folder_of(req.reference_workspace.as_ref())?
@@ -462,6 +489,7 @@ impl CampaignService for CampaignSvc {
             experiment_id,
             package_digest,
             profile: profile.unwrap_or_default(),
+            execution_profile: execution,
             caller: req.caller,
             unlocked: req.unlocked,
             workspace: root.display().to_string(),
@@ -504,7 +532,8 @@ impl CampaignService for CampaignSvc {
                     }
                     let total = campaign.trials.len().max(1);
                     let mut cancelled = false;
-                    for (i, trial) in campaign.trials.iter().enumerate() {
+                    let trials = std::mem::take(&mut campaign.trials);
+                    for (i, trial) in trials.iter().enumerate() {
                         let skip =
                             rec.lock().expect("campaign record").trials[i].state == "skipped";
                         if skip {
@@ -529,9 +558,51 @@ impl CampaignService for CampaignSvc {
                             r.trials[i].phase = phase.to_string();
                             save(&r);
                         };
-                        let outcome =
-                            run::run_trial(&steps, &campaign, &id, trial, &archive, &p, set_phase)
-                                .await;
+                        let outcome = async {
+                            if execution.guarded() {
+                                set_phase("preflight");
+                                let (partition, mut sample) = execution::observe(execution)?;
+                                if campaign.needs_inventory {
+                                    sample.inventory_ms =
+                                        Some(execution::inventory(&steps.containers).await?);
+                                }
+                                let mut r = rec.lock().expect("campaign record");
+                                let baseline =
+                                    r.trials.iter().find_map(|t| t.execution_samples.first());
+                                if campaign
+                                    .partition
+                                    .as_ref()
+                                    .is_some_and(|dir| dir != &partition)
+                                    || baseline.is_some_and(|s| !s.same_placement(&sample))
+                                {
+                                    return Err(JobFailure::from(
+                                        "CPU partition changed between trials".to_string(),
+                                    ));
+                                }
+                                campaign.partition = Some(partition);
+                                r.trials[i].execution_samples.push(sample);
+                                save(&r);
+                            }
+                            let done = run::run_trial(
+                                &steps, &campaign, &id, trial, &archive, &p, set_phase,
+                            )
+                            .await?;
+                            if let Some(partition) = &campaign.partition {
+                                let (current, sample) = execution::observe(execution)?;
+                                let mut r = rec.lock().expect("campaign record");
+                                let samples = &mut r.trials[i].execution_samples;
+                                let changed =
+                                    current != *partition || !samples[0].same_placement(&sample);
+                                samples.push(sample);
+                                if changed {
+                                    return Err(JobFailure::from(
+                                        "CPU partition changed during trial".to_string(),
+                                    ));
+                                }
+                            }
+                            Ok::<_, JobFailure>(done)
+                        }
+                        .await;
                         let mut r = rec.lock().expect("campaign record");
                         match outcome {
                             Ok((path, sha)) => {
@@ -545,6 +616,9 @@ impl CampaignService for CampaignSvc {
                             }
                         }
                         save(&r);
+                        if execution.guarded() && r.trials[i].state == "failed" {
+                            break;
+                        }
                     }
                     // The verdict over what was archived, from the archives, before the campaign
                     // reads as finished.
@@ -589,6 +663,16 @@ impl CampaignService for CampaignSvc {
                     let done = r.trials.len() - failed;
                     if cancelled {
                         Err(JobFailure::cancelled())
+                    } else if failed > 0 && execution.guarded() {
+                        let t = r
+                            .trials
+                            .iter()
+                            .find(|t| t.state == "failed")
+                            .expect("failed trial");
+                        Err(JobFailure::from(format!(
+                            "campaign {id} stopped at {} ({}): {}",
+                            t.id, t.phase, t.error
+                        )))
                     } else if failed > 0 {
                         Err(JobFailure::from(format!(
                             "campaign {id}: {failed} of {} trials failed; see CampaignService.Get",

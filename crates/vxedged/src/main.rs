@@ -9,6 +9,7 @@ mod campaign;
 mod campaign_run;
 mod errors;
 mod events;
+mod execution;
 mod experiment;
 mod exporter;
 mod jobs;

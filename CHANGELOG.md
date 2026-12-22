@@ -6,6 +6,13 @@ All notable changes to this repo are documented here. Format follows
 
 ## [Unreleased]
 
+### Added
+
+- Add opt-in controlled and scientific campaign execution. Check a dedicated
+  CPU partition, capture CPU pressure and bound the container inventory
+  probe. Stop on the first failed trial under these profiles. Development
+  keeps the existing continue-on-failure behavior.
+
 ### Fixed
 
 - Restore recorded host runs without requiring sudo to check whether

@@ -39,9 +39,23 @@ fn intent_of(rec: &CampaignRecord) -> Result<intent::Intent, String> {
 
 /// The trials `rec` archived, each with `intent`'s metrics read from its archive.
 fn trials_of(rec: &CampaignRecord, intent: &intent::Intent) -> Result<Vec<verdict::Trial>, String> {
+    if rec.execution_profile.guarded()
+        && (rec.trials.is_empty()
+            || rec.trials.iter().any(|t| {
+                !matches!(t.state.as_str(), "succeeded" | "skipped")
+                    || t.archive.is_empty()
+                    || t.execution_samples.len() != 2
+                    || !t.execution_samples[0].same_placement(&t.execution_samples[1])
+            }))
+    {
+        return Err("incomplete guarded campaign: verdict withheld".into());
+    }
     rec.trials
         .iter()
-        .filter(|t| t.state == "succeeded" && !t.archive.is_empty())
+        .filter(|t| {
+            (t.state == "succeeded" || (rec.execution_profile.guarded() && t.state == "skipped"))
+                && !t.archive.is_empty()
+        })
         .map(|t| {
             let parameters = t
                 .parameters

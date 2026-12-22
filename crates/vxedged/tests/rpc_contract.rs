@@ -193,6 +193,7 @@ impl Daemon {
             // Daemons run side by side here: each exporter takes a free port.
             .arg("--metrics-listen")
             .arg("127.0.0.1:0")
+            .env_remove("VXEDGE_EXECUTION_PROFILE")
             .envs(env.iter().map(|(k, v)| (*k, v.as_os_str())))
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -4602,4 +4603,64 @@ async fn the_daemon_exporter_is_a_host_target_serving_entity_series() {
         "{page}"
     );
     assert!(get("/").await.starts_with("HTTP/1.1 404"));
+}
+
+#[tokio::test]
+async fn guarded_campaign_stops_after_one_failure_and_refuses_unlocked_science() {
+    use vxedge_api::v1::campaign_service_client::CampaignServiceClient;
+    use vxedge_api::v1::{CampaignListRequest, CampaignStartRequest, CampaignState, TrialState};
+    let (dir, _) = experiment_workspace();
+    let main = std::fs::read_to_string(dir.join("main.yaml")).unwrap();
+    std::fs::write(dir.join("main.yaml"),format!(
+        "{main}\n{TELEMETRY_SERVICE}parameters:\n  n: {{ type: integer, unit: \"1\", default: 1 }}\n\
+        campaign:\n  sweep: {{ n: [1, 2] }}\n  duration_s: 1\n"
+    )).unwrap();
+    for policy in ["controlled", "scientific", "invalid"] {
+        let daemon = Daemon::start_env(|_| {}, &[("VXEDGE_EXECUTION_PROFILE", Path::new(policy))]);
+        let channel = daemon.channel().await;
+        let mut client = CampaignServiceClient::new(channel.clone());
+        let result = client
+            .start(CampaignStartRequest {
+                manifest: path_ref(&dir),
+                unlocked: true,
+                ..Default::default()
+            })
+            .await;
+        if policy != "controlled" {
+            assert_eq!(
+                reason(&result.unwrap_err()),
+                "ERROR_REASON_PARAMETER_INVALID"
+            );
+            assert!(
+                client
+                    .list(CampaignListRequest {})
+                    .await
+                    .unwrap()
+                    .into_inner()
+                    .campaigns
+                    .is_empty()
+            );
+            continue;
+        }
+        let job = result.unwrap().into_inner();
+        assert_eq!(wait_for_job(channel, job.id).await, JobState::Failed as i32);
+        let list = client
+            .list(CampaignListRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        let record = &list.campaigns[0];
+        assert_eq!(record.state, CampaignState::Failed as i32);
+        assert_eq!(record.trials.len(), 2);
+        assert_eq!(record.trials[0].state, TrialState::Failed as i32);
+        assert_eq!(record.trials[1].state, TrialState::Pending as i32);
+        assert!(record.trials[1].error.is_empty());
+        let results = Path::new(&record.results_dir);
+        assert!(!results.join("verdict.json").exists());
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(results.join("campaign.json")).unwrap()).unwrap();
+        assert_eq!(saved["execution_profile"], policy);
+        assert!(!daemon.root.join("run/runs/0/reserved.json").exists());
+    }
+    let _ = std::fs::remove_dir_all(dir);
 }
