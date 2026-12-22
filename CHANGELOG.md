@@ -6,6 +6,23 @@ All notable changes to this repo are documented here. Format follows
 
 ## [Unreleased]
 
+### Added
+
+- Add opt-in controlled and scientific campaign execution. Check a dedicated
+  CPU partition, capture CPU pressure and bound the container inventory
+  probe. Stop on the first failed trial under these profiles. Development
+  keeps the existing continue-on-failure behavior.
+
+### Fixed
+
+- Restore recorded host runs without requiring sudo to check whether
+  their bridge exists. Named namespaces keep their own link lookup.
+
+### Security
+
+- Update Wasmtime and wasmtime-wasi to 50.0.5 for RUSTSEC-2026-0691,
+  RUSTSEC-2026-0692 and RUSTSEC-2026-0693.
+
 ## [0.36.0] - 2026-12-16
 
 CAN FD zone buses (in build): a `kind: can` link between two container devices, a vehicle's `gateways` that route

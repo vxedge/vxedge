@@ -10,7 +10,7 @@
 //! moves it into the trial's records.
 //!
 //! The trial's document is bound in memory and sent inline with its workspace folder: the package
-//! is never written. A failed trial is recorded and the next one runs; `experiment down` runs after
+//! is never written. Development continues after a failed trial; `experiment down` runs after
 //! every trial that got as far as provisioning. The campaign's state lives in `campaign.json` beside
 //! its archives and under the runtime folder's `campaigns/`, so `Get`, `List` and a resumed `Start`
 //! read it after a restart.
@@ -75,6 +75,8 @@ pub struct TrialRecord {
     pub sha256: String,
     #[serde(default)]
     pub error: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub execution_samples: Vec<crate::execution::Sample>,
 }
 
 /// A campaign, as `campaign.json` holds it.
@@ -92,6 +94,8 @@ pub struct CampaignRecord {
     pub package_digest: String,
     #[serde(default)]
     pub profile: String,
+    #[serde(default)]
+    pub execution_profile: crate::execution::Profile,
     #[serde(default)]
     pub caller: String,
     #[serde(default)]
@@ -218,6 +222,9 @@ pub fn write(runtime_dir: &Path, rec: &CampaignRecord) {
 
 /// What the loop needs about the workspace, resolved once at `Start`.
 pub struct Campaign {
+    pub needs_inventory: bool,
+    pub groups: Vec<String>,
+    pub partition: Option<PathBuf>,
     pub root: PathBuf,
     pub text: String,
     pub doc: Value,
@@ -502,6 +509,9 @@ pub async fn run_trial(
     let run_dir = crate::scope::run_dir(&steps.runtime_dir, c.instance);
     let result = async {
         await_job(&steps.engine, up, p, 10, &format!("{} provision", t.id)).await?;
+        if let Some(partition) = &c.partition {
+            crate::execution::check_groups(&steps.containers, &c.groups, partition).await?;
+        }
         // Every later step names this trial's run: the workspace may run elsewhere too.
         let run = crate::services::read_active_record(&run_dir).map(|r| RunRef {
             run_id: r.run_id().to_string(),
@@ -677,7 +687,10 @@ pub async fn run_trial(
     };
     match (result, down) {
         (Ok(done), Ok(())) => Ok(done),
-        (Err(e), _) => Err(e),
+        (Err(e), Err(cleanup)) => Err(e.context(format!(
+            "teardown also failed ({cleanup}); original failure"
+        ))),
+        (Err(e), Ok(())) => Err(e),
         (Ok(_), Err(e)) => Err(e.context(format!("trial {}: down", t.id))),
     }
 }

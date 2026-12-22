@@ -187,11 +187,22 @@ impl ContainerClient {
 
     /// The pid of `group`'s running member `member`, or `None` when it is not running.
     pub async fn member_pid(&self, group: &str, member: &str) -> Option<u32> {
-        let inspected = self
-            .docker
-            .inspect_container(&member_name(group, member), None)
+        self.running_pid(&member_name(group, member)).await
+    }
+
+    /// Bound this read at the caller. Inventory may stall even when ping responds.
+    pub async fn check_inventory(&self) -> Result<(), ContainerError> {
+        let opts = ListContainersOptionsBuilder::new().all(true).build();
+        self.docker
+            .list_containers(Some(opts))
             .await
-            .ok()?;
+            .map(|_| ())
+            .map_err(api("read container inventory".into()))
+    }
+
+    /// Observe the host PID by immutable container ID or name.
+    pub async fn running_pid(&self, id: &str) -> Option<u32> {
+        let inspected = self.docker.inspect_container(id, None).await.ok()?;
         let state = inspected.state?;
         if state.running != Some(true) {
             return None;
