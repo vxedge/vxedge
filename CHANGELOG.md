@@ -6,25 +6,44 @@ All notable changes to this repo are documented here. Format follows
 
 ## [Unreleased]
 
+## [0.37.0] - 2026-12-24
+
+Campaign execution profiles and a readiness check: the daemon can refuse to run a campaign outside a dedicated CPU
+partition, and `campaign readiness` reports what would stop a pinned package without starting a job. The default
+profile, `development`, keeps the existing scheduling and continue-on-failure behaviour. vxAPI is additive: one new
+RPC. A campaign start retried with the same `request_id` is now matched more strictly. Wasmtime 50.0.5 for security
+advisories.
+
+The partition checks are tested against fixtures. No campaign has run on a dedicated partition yet.
+
 ### Added
 
-- Check a pinned experiment with CampaignService.ExperimentReadiness and
-  `campaign readiness`. Report host checks without starting a job.
+- `CampaignService.ExperimentReadiness`, and `vxedge campaign readiness --digest <digest> [--profile <profile>]`,
+  check a package against its expected digest and report the host checks, plan problems and trial count. It reserves
+  nothing and starts no job, and a campaign start checks the host again (#242).
+- Campaign execution profiles, set for the daemon with `VXEDGE_EXECUTION_PROFILE`: `development` (the default),
+  `controlled` and `scientific`. The last two (#241):
+  - need a dedicated CPU partition (cgroup v2), and record its CPUs and CPU pressure before and after each trial;
+  - need the container inventory to answer within 5 seconds, when the experiment uses containers;
+  - stop at the first failed trial, and withhold the verdict of an incomplete campaign.
 
-- Add opt-in controlled and scientific campaign execution. Check a dedicated
-  CPU partition, capture CPU pressure and bound the container inventory
-  probe. Stop on the first failed trial under these profiles. Development
-  keeps the existing continue-on-failure behavior.
+  `scientific` also needs a locked package and an isolated partition of whole cores.
+
+### Changed
+
+- A campaign start that repeats a `request_id` is refused unless the execution profile, the lock setting and the
+  package digest match the first start, as well as the campaign profile (#241).
+- When a trial fails and its teardown fails too, the trial's error reports both (#241).
 
 ### Fixed
 
-- Restore recorded host runs without requiring sudo to check whether
-  their bridge exists. Named namespaces keep their own link lookup.
+- A restarted daemon restores the host's recorded runs without needing sudo to check that their bridge exists.
+  Named network namespaces keep their own link lookup (#241).
 
 ### Security
 
-- Update Wasmtime and wasmtime-wasi to 50.0.5 for RUSTSEC-2026-0691,
-  RUSTSEC-2026-0692 and RUSTSEC-2026-0693.
+- `vxcapsule` pins Wasmtime and `wasmtime-wasi` 50.0.5 (from 50.0.4), for RUSTSEC-2026-0691, RUSTSEC-2026-0692 and
+  RUSTSEC-2026-0693 (#241).
 
 ## [0.36.0] - 2026-12-16
 
