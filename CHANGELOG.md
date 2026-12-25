@@ -6,6 +6,15 @@ All notable changes to this repo are documented here. Format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- A scrape target on a container node is read: vxedged's exporter serves
+  `/runs/<slot>/targets/<host:port>/metrics`, which fetches the target inside the node's network namespace, and
+  `entities.json` names that page as the target's `scrape_via`. The host has no address on a VLAN slice, so a
+  telemetry service that dialed the node's address timed out and every node-exporter series was a gap. Only a target
+  the run declares, on a container node, is served: any other is a 404, and a target that does not answer is a 502,
+  so it stays a failed scrape. vxtelemetry 0.13.0 reads `scrape_via`.
+
 ## [0.37.0] - 2026-12-24
 
 Campaign execution profiles and a readiness check: the daemon can refuse to run a campaign outside a dedicated CPU
