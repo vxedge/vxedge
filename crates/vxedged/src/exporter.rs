@@ -37,13 +37,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tracing::{debug, warn};
 
+use vxedge_core::containers::LazyClient;
+use vxedge_core::containers::spec::INFRA_MEMBER;
 use vxedge_core::entities::{self, HOST};
 use vxedge_core::gateway::{GatewayPlan, Shell, netlink};
 use vxedge_core::model::{Backend, Experiment};
 use vxedge_core::zones::usage::{self, Source};
-
-use vxedge_core::containers::LazyClient;
-use vxedge_core::containers::spec::INFRA_MEMBER;
 
 use crate::services::SharedState;
 
@@ -676,5 +675,62 @@ mod tests {
         let addr = dead.local_addr().unwrap().to_string();
         drop(dead);
         assert!(fetch_at(&addr).unwrap_err().starts_with("no answer"));
+    }
+
+    /// Only a target the experiment declares, on a container node's address, has a page: an
+    /// undeclared port on a node's address, an address no node has and the host have none.
+    #[test]
+    fn only_a_declared_target_on_a_container_node_is_read() {
+        const WORKSPACE: &str = r#"
+kind: vehicle
+id: car
+zones: { front: {} }
+devices:
+  ecu1: { role: zone-controller, zone: front, backend: container }
+  ecu2: { role: zone-controller, zone: front, backend: container }
+functions:
+  f1: { deployed_on: ecu1 }
+links:
+  - { id: l1, endpoints: [{ node: ecu1, port: eth0, ip: 10.1.0.2/24 }], slice: adas }
+  - { id: l2, endpoints: [{ node: ecu2, port: eth0, ip: 10.1.0.3/24 }], slice: adas }
+---
+kind: baseline
+id: bl
+parts:
+  - { ref: 'ghcr.io/vxedge/parts/vxprobe', digest: 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', kind: container, target_ids: f1 }
+---
+kind: experiment
+id: e1
+vehicles: [car]
+baseline: bl
+network:
+  slices:
+    - { id: adas, mode: vlan, vlan: 101 }
+telemetry:
+  prometheus:
+    scrape_targets: ["10.1.0.2:9801", "10.1.0.3:9802", "127.0.0.1:9900"]
+    optional_scrape_targets: ["10.1.0.2:9803"]
+"#;
+        let model = vxedge_core::model::load_workspace_yaml(WORKSPACE).unwrap();
+        let gateway =
+            GatewayPlan::from_model(&model, vxedge_core::instance::Instance::FIRST).unwrap();
+        let node = |t: &str| node_of_target(&model, &gateway, Path::new("/"), t);
+        for declared in ["10.1.0.2:9801", "10.1.0.2:9803"] {
+            let (id, _, image) = node(declared).unwrap_or_else(|| panic!("{declared}"));
+            assert_eq!(id, "ecu1");
+            assert!(image, "ecu1 runs a part image");
+        }
+        let (id, runtime_name, image) = node("10.1.0.3:9802").unwrap();
+        assert_eq!(id, "ecu2");
+        assert!(!image, "ecu2 is a bare namespace");
+        assert!(!runtime_name.is_empty());
+        for refused in [
+            "10.1.0.2:9999",
+            "10.1.0.3:9999",
+            "127.0.0.1:9900",
+            "10.9.9.9:9801",
+        ] {
+            assert_eq!(node(refused), None, "{refused}");
+        }
     }
 }
