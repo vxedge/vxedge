@@ -215,15 +215,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             scope::release(&args.runtime_dir, instance, &c);
         }
     }
-    if let Some(metrics) = exporter::bind(&args.metrics_listen).await {
-        info!(metrics = %exporter::targets().join(","), "metrics exporter listening");
-        tokio::spawn(exporter::serve(
-            metrics,
-            state.clone(),
-            shell.clone(),
-            args.runtime_dir.clone(),
-        ));
-    }
 
     // One instance of each service, shared between its own gRPC endpoint and `ExperimentSvc`,
     // which composes them. Two independent instances would each hold a handle to the same
@@ -232,6 +223,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // here: most verbs never touch containers, so a host without the socket must still get a
     // running daemon, and a socket enabled later must work without a restart.
     let containers = vxedge_core::containers::LazyClient::user();
+    if let Some(metrics) = exporter::bind(&args.metrics_listen).await {
+        info!(metrics = %exporter::targets().join(","), "metrics exporter listening");
+        tokio::spawn(exporter::serve(
+            metrics,
+            state.clone(),
+            shell.clone(),
+            args.runtime_dir.clone(),
+            containers.clone(),
+        ));
+    }
     let gateway = Arc::new(services::GatewaySvc {
         engine: engine.clone(),
         audit: audit.clone(),

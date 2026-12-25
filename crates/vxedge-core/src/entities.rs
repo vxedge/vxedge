@@ -77,6 +77,12 @@ pub struct EntityRecord {
     /// The telemetry scrape targets bound to this entity.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub scrape_targets: Vec<String>,
+    /// Where the telemetry service reads a bound target from instead of dialing it: for a
+    /// container node, the page of the daemon's exporter that reads the target inside the node's
+    /// network namespace, since the host has no address on the node's slice. Filled by the
+    /// daemon, which knows where its exporter listens.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub scrape_via: std::collections::BTreeMap<String, String>,
     /// The log files this daemon writes for the entity, which the ingest reads into `log`
     /// records (decision X-18). Filled by [`add_logs`].
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -174,6 +180,7 @@ pub fn entities_with(model: &Experiment, host_targets: &[String]) -> Vec<EntityR
     };
     let record = |path: String, kind| EntityRecord {
         scrape_targets: bound(&path),
+        scrape_via: Default::default(),
         path,
         kind,
         role: None,

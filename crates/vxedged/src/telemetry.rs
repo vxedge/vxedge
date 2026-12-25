@@ -44,6 +44,22 @@ pub(crate) fn entities(
     let mut entities =
         vxedge_core::entities::entities_with(model, &crate::exporter::targets_for(instance));
     vxedge_core::entities::add_logs(&mut entities, model, runtime_dir, instance);
+    // A container node's exporter answers on its slice only: the telemetry service reads it
+    // through the daemon's exporter, which fetches it inside the node's namespace.
+    for e in &mut entities {
+        if e.kind != vxedge_core::entities::Kind::Node || e.backend.as_deref() != Some("container")
+        {
+            continue;
+        }
+        for t in e.scrape_targets.clone() {
+            if t.contains('/') {
+                continue;
+            }
+            if let Some(page) = crate::exporter::target_page(instance, &t) {
+                e.scrape_via.insert(t, page);
+            }
+        }
+    }
     entities
 }
 
