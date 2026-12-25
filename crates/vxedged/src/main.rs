@@ -215,6 +215,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             scope::release(&args.runtime_dir, instance, &c);
         }
     }
+
+    // The one Podman API client (the user's rootless socket), shared with the exporter, which reads
+    // a container node's scrape target inside its namespace. Connected on first use, not
+    // here: most verbs never touch containers, so a host without the socket must still get a
+    // running daemon, and a socket enabled later must work without a restart.
+    let containers = vxedge_core::containers::LazyClient::user();
     if let Some(metrics) = exporter::bind(&args.metrics_listen).await {
         info!(metrics = %exporter::targets().join(","), "metrics exporter listening");
         tokio::spawn(exporter::serve(
@@ -222,16 +228,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             state.clone(),
             shell.clone(),
             args.runtime_dir.clone(),
+            containers.clone(),
         ));
     }
 
     // One instance of each service, shared between its own gRPC endpoint and `ExperimentSvc`,
     // which composes them. Two independent instances would each hold a handle to the same
     // `EdgeState` while looking unrelated — the kind of aliasing that is fine until it isn't.
-    // The one Podman API client (the user's rootless socket). Connected on first fiveg use, not
-    // here: most verbs never touch containers, so a host without the socket must still get a
-    // running daemon, and a socket enabled later must work without a restart.
-    let containers = vxedge_core::containers::LazyClient::user();
     let gateway = Arc::new(services::GatewaySvc {
         engine: engine.clone(),
         audit: audit.clone(),

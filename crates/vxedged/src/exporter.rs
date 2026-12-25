@@ -17,6 +17,12 @@
 //!   `vxedge_slice_overlimits_total`. The class is the gateway's, so every vehicle whose links use
 //!   the slice reports the same queue.
 //! - `vxedge_process_*{process="vxedged"}` on `host`: the observer's own cost.
+//!
+//! A node's own exporter is served apart, one page per scrape target the experiment binds to a
+//! container node: `/runs/<s>/targets/<host:port>/metrics` reads the target inside the node's
+//! network namespace, as `entities.json`'s `scrape_via` tells the telemetry service, because the
+//! host has no address on the node's slice. A target that does not answer is a 502, so its scrape
+//! fails and a required target leaves its gap. Only the active run's declared targets are served.
 //! - `vxedge_gptp_offset_seconds`, `vxedge_gptp_path_delay_seconds`: each `network.time_sync`
 //!   follower's offset from the grandmaster and peer delay, with the follower as entity, read
 //!   from its `ptp4l` over its management socket (`vxedge_core::gptp`). A follower that does not
@@ -31,6 +37,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tracing::{debug, warn};
 
+use vxedge_core::containers::LazyClient;
+use vxedge_core::containers::spec::INFRA_MEMBER;
 use vxedge_core::entities::{self, HOST};
 use vxedge_core::gateway::{GatewayPlan, Shell, netlink};
 use vxedge_core::model::{Backend, Experiment};
@@ -65,6 +73,24 @@ fn page_of(path: &str) -> Option<Option<vxedge_core::instance::Instance>> {
     vxedge_core::instance::Instance::parse(slot).ok().map(Some)
 }
 
+/// The page of the run in slot `instance` that reads node-bound scrape target `target`
+/// (`host:port`) inside its node's namespace, or `None` when no exporter is listening. A scraper
+/// reads it at `<page>/metrics`.
+pub fn target_page(instance: vxedge_core::instance::Instance, target: &str) -> Option<String> {
+    targets_for(instance)
+        .into_iter()
+        .next()
+        .map(|run| format!("{run}/targets/{target}"))
+}
+
+/// The slot and target a request path names: `/runs/<s>/targets/<host:port>/metrics`.
+fn target_of(path: &str) -> Option<(vxedge_core::instance::Instance, String)> {
+    let rest = path.strip_prefix("/runs/")?.strip_suffix("/metrics")?;
+    let (slot, target) = rest.split_once("/targets/")?;
+    let instance = vxedge_core::instance::Instance::parse(slot).ok()?;
+    (!target.is_empty() && !target.contains('/')).then(|| (instance, target.to_string()))
+}
+
 /// Bind `listen` (`host:port`; port 0 picks one). A failure is logged and the daemon runs
 /// without an exporter: its experiments then have no host-side series, and nothing else changes.
 pub async fn bind(listen: &str) -> Option<TcpListener> {
@@ -85,14 +111,25 @@ pub async fn bind(listen: &str) -> Option<TcpListener> {
 }
 
 /// Serve `/metrics` until the daemon exits.
-pub async fn serve(listener: TcpListener, state: SharedState, shell: Shell, runtime_dir: PathBuf) {
+pub async fn serve(
+    listener: TcpListener,
+    state: SharedState,
+    shell: Shell,
+    runtime_dir: PathBuf,
+    containers: LazyClient,
+) {
     loop {
         let Ok((stream, _)) = listener.accept().await else {
             continue;
         };
-        let (state, shell, runtime_dir) = (state.clone(), shell.clone(), runtime_dir.clone());
+        let (state, shell, runtime_dir, containers) = (
+            state.clone(),
+            shell.clone(),
+            runtime_dir.clone(),
+            containers.clone(),
+        );
         tokio::spawn(async move {
-            if let Err(e) = answer(stream, state, shell, runtime_dir).await {
+            if let Err(e) = answer(stream, state, shell, runtime_dir, containers).await {
                 debug!(error = %e, "metrics request");
             }
         });
@@ -104,6 +141,7 @@ async fn answer(
     state: SharedState,
     shell: Shell,
     runtime_dir: PathBuf,
+    containers: LazyClient,
 ) -> std::io::Result<()> {
     let mut head = Vec::with_capacity(512);
     let mut buf = [0u8; 512];
@@ -124,7 +162,10 @@ async fn answer(
     let mut parts = line.split_whitespace();
     let (method, path) = (parts.next(), parts.next());
     let page = path.and_then(page_of).filter(|_| method == Some("GET"));
-    let (status, body) = if let Some(page) = page {
+    let node_target = path.and_then(target_of).filter(|_| method == Some("GET"));
+    let (status, body) = if let Some((instance, target)) = node_target {
+        node_target_page(&state, &containers, instance, &target).await
+    } else if let Some(page) = page {
         let snapshot = {
             let s = state.lock().await;
             // `/metrics` is the page of the only run; with several, each has its own.
@@ -155,7 +196,9 @@ async fn answer(
     } else {
         (
             "404 Not Found",
-            "only GET /metrics and /runs/<slot>/metrics are served\n".to_string(),
+            "only GET /metrics, /runs/<slot>/metrics and /runs/<slot>/targets/<host:port>/metrics \
+             are served\n"
+                .to_string(),
         )
     };
     let response = format!(
@@ -165,6 +208,128 @@ async fn answer(
     );
     stream.write_all(response.as_bytes()).await?;
     stream.shutdown().await
+}
+
+/// The page of node-bound scrape target `target` in the run in slot `instance`: the target's
+/// own `/metrics`, read inside its node's network namespace. Only a target the active run's
+/// experiment declares and binds to a container node is served, so the page reads nothing else;
+/// a target that does not answer in time is a 502, which the scraper counts as a failed scrape.
+async fn node_target_page(
+    state: &SharedState,
+    containers: &LazyClient,
+    instance: vxedge_core::instance::Instance,
+    target: &str,
+) -> (&'static str, String) {
+    let node = {
+        let s = state.lock().await;
+        let run = s.run(instance);
+        run.active.as_ref().and_then(|a| {
+            let gateway = run.gateway.as_ref()?;
+            node_of_target(&a.model, gateway, &a.dir, target)
+        })
+    };
+    let Some((node_id, runtime_name, image)) = node else {
+        return (
+            "404 Not Found",
+            format!(
+                "`{target}` is not a scrape target the run in slot {instance} binds to a container node\n"
+            ),
+        );
+    };
+    let netns = if image {
+        let pid = match containers.get().await {
+            Ok(c) => c.member_pid(&runtime_name, INFRA_MEMBER).await,
+            Err(_) => None,
+        };
+        match pid {
+            Some(pid) => format!("/proc/{pid}/ns/net"),
+            None => return ("502 Bad Gateway", format!("`{node_id}` is not running\n")),
+        }
+    } else {
+        runtime_name
+    };
+    let addr = target.to_string();
+    let read = tokio::task::spawn_blocking(move || {
+        netlink::in_netns(&netns, move || fetch_at(&addr))
+            .map_err(|e| format!("cannot enter `{netns}`: {e}"))
+    })
+    .await;
+    match read {
+        Ok(Ok(Ok(body))) => ("200 OK", body),
+        Ok(Ok(Err(why))) | Ok(Err(why)) => (
+            "502 Bad Gateway",
+            format!("`{target}` on `{node_id}`: {why}\n"),
+        ),
+        Err(e) => ("502 Bad Gateway", format!("`{target}`: {e}\n")),
+    }
+}
+
+/// The node a declared scrape target is bound to, when it is a container node of the run:
+/// its id, its runtime name, and whether it runs an image (whose infra container holds the
+/// namespace) or is a bare namespace of that name.
+fn node_of_target(
+    model: &Experiment,
+    gateway: &GatewayPlan,
+    dir: &Path,
+    target: &str,
+) -> Option<(String, String, bool)> {
+    let t = &model.telemetry;
+    if !t
+        .scrape_targets
+        .iter()
+        .chain(&t.optional_scrape_targets)
+        .any(|d| d == target)
+    {
+        return None;
+    }
+    let path = entities::target_entity(model, target);
+    if path == HOST {
+        return None;
+    }
+    vxedge_core::zones::plan_nodes_from_model(model, gateway, dir)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|np| {
+            np.backend == Backend::Container
+                && entities::node_path(model, &np.node_id).as_deref() == Some(path.as_str())
+        })
+        .map(|np| (np.node_id.clone(), np.runtime_name(), np.image.is_some()))
+}
+
+/// `GET /metrics` from `addr` (`host:port`), in the calling thread's namespace: the body of a
+/// 200, or why there is none. The whole read fits well inside a scraper's timeout, so a target
+/// that does not answer is a failed scrape rather than a timed-out one.
+fn fetch_at(addr: &str) -> Result<String, String> {
+    use std::io::{Read as _, Write as _};
+    use std::net::ToSocketAddrs as _;
+    let sock = addr
+        .to_socket_addrs()
+        .map_err(|e| e.to_string())?
+        .next()
+        .ok_or_else(|| format!("`{addr}` is not an address"))?;
+    let mut stream = std::net::TcpStream::connect_timeout(&sock, Duration::from_millis(800))
+        .map_err(|e| format!("no answer: {e}"))?;
+    stream
+        .set_read_timeout(Some(Duration::from_millis(1200)))
+        .map_err(|e| e.to_string())?;
+    stream
+        .write_all(
+            format!("GET /metrics HTTP/1.1\r\nhost: {addr}\r\nconnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .map_err(|e| e.to_string())?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).map_err(|e| e.to_string())?;
+    let raw = String::from_utf8_lossy(&raw);
+    let (head, body) = raw
+        .split_once("\r\n\r\n")
+        .ok_or("a malformed HTTP response")?;
+    let status = head.lines().next().unwrap_or_default();
+    if status.split_whitespace().nth(1) == Some("200") {
+        Ok(body.to_string())
+    } else {
+        Err(format!("answered `{status}`"))
+    }
 }
 
 /// Served for an HTB class only: a `taprio` class has no rate to be over.
@@ -460,5 +625,112 @@ mod tests {
             page.contains("vxedge_process_cpu_seconds_total{entity=\"host\",process=\"vxedged\"}")
         );
         assert!(!page.contains("vxedge_node_"));
+    }
+    #[test]
+    fn a_target_page_names_its_slot_and_a_plain_target() {
+        let first = vxedge_core::instance::Instance::FIRST;
+        assert_eq!(
+            target_of(&format!("/runs/{first}/targets/10.119.1.11:9470/metrics")),
+            Some((first, "10.119.1.11:9470".to_string()))
+        );
+        assert_eq!(target_of(&format!("/runs/{first}/targets//metrics")), None);
+        assert_eq!(
+            target_of(&format!("/runs/{first}/targets/a:1/x/metrics")),
+            None
+        );
+        assert_eq!(target_of(&format!("/runs/{first}/metrics")), None);
+        assert_eq!(page_of(&format!("/runs/{first}/targets/a:1/metrics")), None);
+    }
+
+    /// A target that answers is its body; one that answers another status, or nothing, is why.
+    #[test]
+    fn a_node_target_is_read_or_says_why_not() {
+        use std::io::{Read as _, Write as _};
+        let serve = |status: &'static str| {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = l.local_addr().unwrap().to_string();
+            std::thread::spawn(move || {
+                let (mut s, _) = l.accept().unwrap();
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf);
+                let body = "vxtest_frames_total 7\n";
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+            addr
+        };
+        assert_eq!(
+            fetch_at(&serve("200 OK")).unwrap(),
+            "vxtest_frames_total 7\n"
+        );
+        assert!(
+            fetch_at(&serve("404 Not Found"))
+                .unwrap_err()
+                .contains("404")
+        );
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = dead.local_addr().unwrap().to_string();
+        drop(dead);
+        assert!(fetch_at(&addr).unwrap_err().starts_with("no answer"));
+    }
+
+    /// Only a target the experiment declares, on a container node's address, has a page: an
+    /// undeclared port on a node's address, an address no node has and the host have none.
+    #[test]
+    fn only_a_declared_target_on_a_container_node_is_read() {
+        const WORKSPACE: &str = r#"
+kind: vehicle
+id: car
+zones: { front: {} }
+devices:
+  ecu1: { role: zone-controller, zone: front, backend: container }
+  ecu2: { role: zone-controller, zone: front, backend: container }
+functions:
+  f1: { deployed_on: ecu1 }
+links:
+  - { id: l1, endpoints: [{ node: ecu1, port: eth0, ip: 10.1.0.2/24 }], slice: adas }
+  - { id: l2, endpoints: [{ node: ecu2, port: eth0, ip: 10.1.0.3/24 }], slice: adas }
+---
+kind: baseline
+id: bl
+parts:
+  - { ref: 'ghcr.io/vxedge/parts/vxprobe', digest: 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', kind: container, target_ids: f1 }
+---
+kind: experiment
+id: e1
+vehicles: [car]
+baseline: bl
+network:
+  slices:
+    - { id: adas, mode: vlan, vlan: 101 }
+telemetry:
+  prometheus:
+    scrape_targets: ["10.1.0.2:9801", "10.1.0.3:9802", "127.0.0.1:9900"]
+    optional_scrape_targets: ["10.1.0.2:9803"]
+"#;
+        let model = vxedge_core::model::load_workspace_yaml(WORKSPACE).unwrap();
+        let gateway =
+            GatewayPlan::from_model(&model, vxedge_core::instance::Instance::FIRST).unwrap();
+        let node = |t: &str| node_of_target(&model, &gateway, Path::new("/"), t);
+        for declared in ["10.1.0.2:9801", "10.1.0.2:9803"] {
+            let (id, _, image) = node(declared).unwrap_or_else(|| panic!("{declared}"));
+            assert_eq!(id, "ecu1");
+            assert!(image, "ecu1 runs a part image");
+        }
+        let (id, runtime_name, image) = node("10.1.0.3:9802").unwrap();
+        assert_eq!(id, "ecu2");
+        assert!(!image, "ecu2 is a bare namespace");
+        assert!(!runtime_name.is_empty());
+        for refused in [
+            "10.1.0.2:9999",
+            "10.1.0.3:9999",
+            "127.0.0.1:9900",
+            "10.9.9.9:9801",
+        ] {
+            assert_eq!(node(refused), None, "{refused}");
+        }
     }
 }
